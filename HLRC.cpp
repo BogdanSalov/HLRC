@@ -1125,7 +1125,18 @@ void benchmarks() {
 #include "run_config.hpp"
 
 int main(int argc, char* argv[]) try {
-    if (argc > 1 && std::string_view(argv[1]) == "--config") {
+    const std::string_view command = argc > 1 ? argv[1] : "";
+    if (command == "help" || command == "--help" || command == "-h") {
+        std::cout << "hlrc COMMAND [--config config.cfg] [--option value ...]\n"
+                     "  train     Train from scratch (replaces weights)\n"
+                     "  resume    Continue training existing weights\n"
+                     "  generate  Generate text without training\n"
+                     "  info      Inspect saved weights\n"
+                     "  compare   Compare models on a corpus\n"
+                     "  hlrc --config FILE.ini  Run a single-mode config\n";
+        return 0;
+    }
+    if (command == "--config" || (!command.empty() && command.front() != '-')) {
         auto options = run_config::expand(argc, argv);
         std::vector<char*> args;
         for (auto& option : options) args.push_back(option.data());

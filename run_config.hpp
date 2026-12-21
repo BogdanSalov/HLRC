@@ -18,10 +18,13 @@ inline std::string trim(const std::string &s) {
     return s.substr(start, s.find_last_not_of(" \t\r") - start + 1);
 }
 
-inline Options read(const std::filesystem::path &path) {
+inline const Keys commands{"train", "resume", "generate", "info", "compare"};
+
+inline Options read(const std::filesystem::path &path, const std::string &command) {
     std::ifstream file(path);
     if (!file) throw std::runtime_error("cannot open config " + path.string());
-    Options result;
+    std::map<std::string, Options> sections;
+    std::string section;
     std::string line;
     int n = 0;
     while (std::getline(file, line)) {
@@ -32,6 +35,16 @@ inline Options read(const std::filesystem::path &path) {
         if (line.find('\0') != std::string::npos) error("unexpected NUL");
         line = trim(line);
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line.front() == '[') {
+            if (command.empty()) error("specify train, resume, generate, info or compare before --config");
+            if (line.back() != ']') error("invalid section");
+            section = trim(line.substr(1, line.size() - 2));
+            if (!commands.count(section) && section != "common" && section != "training")
+                error("unknown section " + section);
+            if (!sections.emplace(section, Options{}).second) error("duplicate section " + section);
+            continue;
+        }
+        if (!command.empty() && section.empty()) error("expected section before option");
         auto sep = line.find('=');
         if (sep == std::string::npos) error("expected key = value");
         auto key = trim(line.substr(0, sep));
@@ -44,17 +57,44 @@ inline Options read(const std::filesystem::path &path) {
         if (key.empty() || (value.empty() && key != "prompt")) error("empty key or value");
         if (key == "corpus" || key == "weights")
             value = (path.parent_path() / value).string();
-        if (!result.emplace(key, value).second) error("duplicate option " + key);
+        if (!command.empty() && key == "mode") error("mode is selected by the command");
+        if (!sections[section].emplace(key, value).second) error("duplicate option " + key);
     }
     if (file.bad()) throw std::runtime_error("cannot read config " + path.string());
+    if (command.empty()) return sections[""];
+    if (!sections.count(command)) throw std::invalid_argument("missing section [" + command + "]");
+    Options result{{"mode", command}};
+    for (const auto &[key, value] : sections["common"]) {
+        if (key == "weights") {
+            if (command != "compare") result[key] = value;
+        } else if (key == "corpus") {
+            if (command != "generate" && command != "info") result[key] = value;
+        } else if (key == "prompt" || key == "gen-len") {
+            if (command != "info" && command != "compare") result[key] = value;
+        } else throw std::invalid_argument("invalid [common] key " + key);
+    }
+    if (command == "train" || command == "compare")
+        for (const auto &[key, value] : sections["training"]) result[key] = value;
+    for (const auto &[key, value] : sections[command]) result[key] = value;
     return result;
 }
 
 // Convert a single run into the existing CLI so validation and training stay shared.
 inline std::vector<std::string> expand(int argc, char **argv) {
-    if (argc < 3) throw std::invalid_argument("--config requires a path");
-    const auto optsPath = std::filesystem::path(argv[2]);
-    Options opts = read(optsPath);
+    std::string command = argv[1];
+    int first = 2;
+    if (command == "--config") {
+        command.clear();
+        first = 1;
+    } else if (!commands.count(command)) {
+        throw std::invalid_argument("unknown command " + command + " (see hlrc help)");
+    }
+    std::filesystem::path optsPath = "config.cfg";
+    if (first < argc && std::string(argv[first]) == "--config") {
+        if (++first >= argc) throw std::invalid_argument("--config requires a path");
+        optsPath = argv[first++];
+    }
+    Options opts = read(optsPath, command);
     const auto mode = opts["mode"];
     opts.erase("mode");
     const bool train = mode == "train", resume = mode == "resume", compare = mode == "compare";
@@ -80,7 +120,7 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     // Explicit command-line paths use the working directory, as in a normal CLI run.
     if (resume) allowed.insert({"lr", "batch-size"});
     if (resume || generate) allowed.insert({"threads", "serial"});
-    for (int i = 3; i < argc; ++i) {
+    for (int i = first; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg.compare(0, 2, "--") || !allowed.count(arg.substr(2)))
             throw std::invalid_argument("invalid override for " + mode + ": " + arg);
