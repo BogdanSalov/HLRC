@@ -108,6 +108,74 @@ inline std::vector<V> scan(const std::vector<V> &x, const V &decay, const V &ini
     return b;
 }
 
+struct Optimizer {
+    enum Method { SGD, Momentum, RMSProp, Adam, AdamW };
+    inline static const std::vector<std::string> names{"sgd", "momentum", "rmsprop", "adam", "adamw"};
+    int method = SGD;
+    bool tight = false;
+    uint64_t step = 0;
+    float decay = .01f;
+    int buffers() const { return method == SGD ? 0 : method >= Adam ? 2 : 1; }
+    void validate() const {
+        if (method < 0 || method > AdamW || !(decay >= 0 && decay <= 1))
+            throw std::invalid_argument("invalid optimizer or weight decay");
+    }
+    void select(const std::string &name) {
+        method = std::find(names.begin(), names.end(), name) - names.begin();
+        validate();
+    }
+};
+
+struct Sampling {
+    float temperature = 1, top_p = 1;
+    int top_k = 0, seed = -1;
+    void validate() const {
+        if (!(temperature >= 0) || !std::isfinite(temperature) || !(top_p > 0 && top_p <= 1) ||
+            top_k < 0 || top_k > 256 || seed < -1)
+            throw std::invalid_argument("invalid sampling options");
+    }
+    int sample(V w, std::mt19937 &rng) const {
+        auto largest = std::max_element(w.begin(), w.end());
+        if (!temperature || top_k == 1)
+            return largest - w.begin();
+        float m = *largest;
+        for (auto &z : w)
+            z = std::exp((z - m) / temperature);
+        if (top_k || top_p < 1) {
+            IDs order(w.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return w[a] > w[b]; });
+            if (top_k)
+                for (size_t i = top_k; i < order.size(); ++i)
+                    w[order[i]] = 0;
+            double target = top_p * std::accumulate(w.begin(), w.end(), 0.), sum = 0;
+            for (int i : order) {
+                if (sum >= target)
+                    w[i] = 0;
+                sum += w[i];
+            }
+        }
+        return std::discrete_distribution<int>(w.begin(), w.end())(rng);
+    }
+};
+
+// For symmetric G = W^T W, lambda_max(G) <= max absolute row sum.
+// Accumulate in double and include a small rounding margin.
+inline double gram_bound(const V &w, int d) {
+    std::vector<double> rows(d);
+    // WW^T has the same nonzero eigenvalues and contiguous rows.
+    for (int i = 0; i < d; ++i)
+        for (int j = 0; j <= i; ++j) {
+            double v = 0;
+            for (int k = 0; k < d; ++k)
+                v += double(w[i * d + k]) * w[j * d + k];
+            rows[i] += std::abs(v);
+            if (i != j)
+                rows[j] += std::abs(v);
+        }
+    return std::sqrt(*std::max_element(rows.begin(), rows.end())) * (1 + 1e-7);
+}
+
 struct Config {
     int d = 32, anchors = 4, levels = 4, lo = 2, hi = 16, threads = 4;
     float tol = 1e-4f, beta = .5f;
@@ -136,11 +204,13 @@ struct Plateau {
         uint64_t id = 14695981039346656037ULL;
         for (unsigned char ch : validation)
             id = (id ^ ch) * 1099511628211ULL;
-        if (dataset != id) reset();
+        if (dataset != id)
+            reset();
         dataset = id;
     }
     float next(double loss, float lr) {
-        if (!enabled) return lr;
+        if (!enabled)
+            return lr;
         if (best < 0 || loss < best - delta) {
             best = loss;
             stale = 0;
@@ -159,6 +229,7 @@ struct ModelHeader {
     float lr = .05f;
     uint64_t epochs = 0;
     Plateau schedule{};
+    Optimizer opt{};
     int version = 4;
 
     uint32_t count() const {
@@ -169,6 +240,7 @@ struct ModelHeader {
     void validate() const {
         const auto &a = config;
         schedule.validate();
+        opt.validate();
         if ((a.kind != "hlrc" && a.kind != "rnn" && a.kind != "gru" && a.kind != "transformer") ||
             a.d < 1 || a.d > 2048 || length < 2 || length > 1048576 || batch < 1 || !std::isfinite(lr) ||
             lr < 0 || !std::isfinite(a.tol) || a.tol < 0 || !(a.beta >= 0 && a.beta <= 1) ||
@@ -181,9 +253,10 @@ struct ModelHeader {
         validate();
         auto word = [&](uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         auto real = [&](float v) { out.write(reinterpret_cast<const char *>(&v), 4); };
-        static_assert(sizeof(double)==8 && std::numeric_limits<double>::is_iec559);
-        out.write("HLRCBIN4", 8);
-        word(136);
+        static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
+        bool extended = opt.method != Optimizer::SGD || opt.tight;
+        out.write(extended ? "HLRCBIN5" : "HLRCBIN4", 8);
+        word(extended ? 156 : 136);
         word(0x01020304);
         word(256);
         word(32);
@@ -215,6 +288,13 @@ struct ModelHeader {
         out.write(reinterpret_cast<const char *>(&schedule.best), 8);
         word(uint32_t(schedule.dataset));
         word(uint32_t(schedule.dataset >> 32));
+        if (extended) {
+            word(opt.method);
+            word(opt.tight);
+            word(uint32_t(opt.step));
+            word(uint32_t(opt.step >> 32));
+            real(opt.decay);
+        }
     }
     static ModelHeader read(std::istream &in) {
         static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
@@ -242,10 +322,14 @@ struct ModelHeader {
         char magic[8];
         if (!in.read(magic, 8))
             fail();
-        bool v4 = std::string_view(magic, 8) == "HLRCBIN4";
+        bool v5 = std::string_view(magic, 8) == "HLRCBIN5";
+        bool v4 = v5 || std::string_view(magic, 8) == "HLRCBIN4";
         if (v4 || std::string_view(magic, 8) == "HLRCBIN3") {
-            h.version = v4 ? 4 : 3;
-            if (word() != (v4 ? 136u : 96u) || word() != 0x01020304 || word() != 256 || word() != 32)
+            h.version = v5 ? 5 : v4 ? 4 : 3;
+            if (word() != (v5   ? 156u
+                           : v4 ? 136u
+                                : 96u) ||
+                word() != 0x01020304 || word() != 256 || word() != 32)
                 fail();
             uint32_t n = word();
             char kind[12];
@@ -277,16 +361,28 @@ struct ModelHeader {
             if (v4) {
                 auto &s = h.schedule;
                 auto enabled = word();
-                if (enabled > 1) fail();
+                if (enabled > 1)
+                    fail();
                 s.enabled = enabled;
                 s.patience = integer();
                 s.stale = integer();
                 s.factor = real();
                 s.delta = real();
                 s.floor = real();
-                if (!in.read(reinterpret_cast<char *>(&s.best), 8)) fail();
+                if (!in.read(reinterpret_cast<char *>(&s.best), 8))
+                    fail();
                 s.dataset = word();
                 s.dataset |= uint64_t(word()) << 32;
+            }
+            if (v5) {
+                h.opt.method = integer();
+                auto tight = word();
+                if (tight > 1)
+                    fail();
+                h.opt.tight = tight;
+                h.opt.step = word();
+                h.opt.step |= uint64_t(word()) << 32;
+                h.opt.decay = real();
             }
             if (n != h.count())
                 fail();
@@ -314,7 +410,7 @@ struct ModelHeader {
         h.validate();
         auto start = in.tellg();
         in.seekg(0, std::ios::end);
-        if (!in || in.tellg() - start != std::streamoff(h.count()) * 4)
+        if (!in || in.tellg() - start != std::streamoff(h.count()) * 4 * (1 + h.opt.buffers()))
             throw std::runtime_error("incorrect weights size");
         in.seekg(start);
         return h;
@@ -330,19 +426,22 @@ struct ModelHeader {
         if (version >= 3)
             std::cout << " parallel=" << a.parallel << " threads=" << a.threads
                       << " batch_size=" << batch << " lr=" << lr << " trained_epochs=" << epochs;
+        std::cout << " optimizer=" << Optimizer::names[opt.method] << " step=" << opt.step
+                  << " norm_bound=" << (opt.tight ? "gram" : "classic") << " weight_decay=" << opt.decay;
         if (version >= 4) {
             std::cout << " lr_scheduler=" << (schedule.enabled ? "plateau" : "off")
                       << " lr_patience=" << schedule.patience << " lr_factor=" << schedule.factor
                       << " lr_min_delta=" << schedule.delta << " min_lr=" << schedule.floor
                       << " stale=" << schedule.stale;
-            if (schedule.best >= 0) std::cout << " best_val_loss=" << schedule.best;
+            if (schedule.best >= 0)
+                std::cout << " best_val_loss=" << schedule.best;
         }
         std::cout << '\n';
     }
 };
 
 struct Param {
-    V w, g, cache;
+    V w, g, cache, first, second;
     Param(int n, std::mt19937 &rng, float sd) : w(n), g(n) {
         std::normal_distribution<float> dist(0, sd);
         if (sd)
@@ -415,7 +514,8 @@ struct Tape {
         ops.clear();
     }
     int allocate(size_t size) {
-        if (used == nodes.size()) nodes.emplace_back();
+        if (used == nodes.size())
+            nodes.emplace_back();
         nodes[used].x.resize(size);
         nodes[used].g.assign(size, 0);
         return used++;
@@ -446,9 +546,7 @@ struct Tape {
         for (int i = 0; i < m; ++i)
             y[i] = dot(&p.cache[i * d], x(a).data(), d);
         int u = put(y);
-        ops.emplace_back([=, &p] {
-            dense_backward(p, x(a).data(), g(u).data(), g(a).data(), d, m);
-        });
+        ops.emplace_back([=, &p] { dense_backward(p, x(a).data(), g(u).data(), g(a).data(), d, m); });
         return u;
     }
     int add(int a, int b, float l = 1, float r = 1) {
@@ -538,7 +636,7 @@ struct Model : Tape {
     size_t iterations = 0;
     V decay;
     std::deque<Param> p;
-    Model(Config cfg, std::mt19937 &rng) : c(cfg), d(c.d) {
+    Model(Config cfg, std::mt19937 &rng, Optimizer optimizer = {}) : c(cfg), d(c.d), opt(optimizer) {
         if (d < 1 || d > 2048 || c.anchors < 0 || c.levels < 0 || c.levels > 20 || c.lo < 1 ||
             c.hi < c.lo || c.hi > 512 || !(c.tol >= 0) || !(c.beta >= 0 && c.beta <= 1))
             throw std::invalid_argument("model dimensions");
@@ -560,13 +658,73 @@ struct Model : Tape {
             p.emplace_back(d, rng, 0);
         update(0);
     }
-    void update(float lr) {
-        for (auto &v : p)
+    Optimizer opt;
+    Sampling sampling;
+    bool diagnostics = false;
+    std::vector<double> grad_sq;
+    size_t batches = 0, saturated = 0, activations = 0, positions = 0, total_steps = 0;
+    void begin_stats() {
+        grad_sq.assign(p.size(), 0);
+        batches = saturated = activations = positions = total_steps = 0;
+    }
+    std::string stats() const {
+        std::ostringstream s;
+        s << std::setprecision(4) << " grad_norm=[";
+        for (size_t i = 0; i < grad_sq.size(); ++i)
+            s << (i ? "," : "") << std::sqrt(grad_sq[i] / std::max<size_t>(1, batches));
+        s << "]";
+        if (activations)
+            s << " L3_sat=" << 100. * saturated / activations
+              << "% iters=" << double(total_steps) / positions;
+        return s.str();
+    }
+    void update(float lr, size_t tokens = 0) {
+        if (tokens && opt.method != Optimizer::SGD && ++opt.step == 0)
+            throw std::overflow_error("optimizer step overflow");
+        if (tokens && diagnostics)
+            ++batches;
+        const double corr1 = opt.method >= Optimizer::Adam ? 1 - std::pow(.9, double(opt.step)) : 1;
+        const double corr2 = opt.method >= Optimizer::Adam ? 1 - std::pow(.999, double(opt.step)) : 1;
+        const float scale = tokens ? lr / tokens : lr;
+        for (size_t k = 0; k < p.size(); ++k) {
+            auto &v = p[k];
+            if (tokens) {
+                if (opt.buffers())
+                    v.first.resize(v.w.size());
+                if (opt.buffers() == 2)
+                    v.second.resize(v.w.size());
+            }
             for (size_t j = 0; j < v.w.size(); ++j) {
-                v.w[j] -= std::clamp(lr * v.g[j], -5.f, 5.f);
+                float change = scale * v.g[j];
+                if (tokens && (diagnostics || opt.buffers())) {
+                    float grad = v.g[j] / tokens;
+                    if (diagnostics)
+                        grad_sq[k] += double(grad) * grad;
+                    if (opt.buffers()) {
+                        float &m = v.first[j];
+                        if (opt.method == Optimizer::Momentum) {
+                            m = .9f * m + grad;
+                            change = lr * m;
+                        } else if (opt.method == Optimizer::RMSProp) {
+                            m = .99f * m + .01f * grad * grad;
+                            change = lr * grad / (std::sqrt(m) + 1e-8f);
+                        } else {
+                            float &r = v.second[j];
+                            m = .9f * m + .1f * grad;
+                            r = .999f * r + .001f * grad * grad;
+                            change = lr * (m / corr1) / (std::sqrt(r / corr2) + 1e-8);
+                            if (opt.method == Optimizer::AdamW && !(c.kind == "hlrc" && k == 4))
+                                change += lr * opt.decay * v.w[j];
+                        }
+                        if (!std::isfinite(m) || (opt.buffers() == 2 && !std::isfinite(v.second[j])))
+                            throw std::runtime_error("nonfinite optimizer state");
+                    }
+                }
+                v.w[j] -= std::clamp(change, -5.f, 5.f);
                 if (!std::isfinite(v.w[j]))
                     throw std::runtime_error("nonfinite weight");
             }
+        }
         if (c.kind == "hlrc") {
             // ||W||2 <= sqrt(||W||1 ||W||inf).
             V col(d);
@@ -581,6 +739,8 @@ struct Model : Tape {
                 maxrow = std::max(maxrow, row_sum);
             }
             float bound = std::sqrt(maxrow * *std::max_element(col.begin(), col.end()));
+            if (opt.tight && bound > .98f)
+                bound = std::min<double>(bound, gram_bound(p[2].w, d));
             if (bound > .98f)
                 for (float &w : p[2].w)
                     w *= .98f / bound;
@@ -776,7 +936,8 @@ struct Model : Tape {
         state.keys.clear();
         for (auto k : bank)
             state.keys.emplace_back(k.first, x(k.second));
-        y = solve_block(y, bias);
+        if (c.hi)
+            y = solve_block(y, bias);
         if (c.levels)
             refine(y, 1 << (c.levels - 1));
         return y;
@@ -843,6 +1004,8 @@ struct Model : Tape {
                  hlrc::Progress *progress = nullptr) {
         if (data.size() < 2 || len < 1 || batch < 1)
             throw std::invalid_argument("epoch dimensions");
+        if (train && diagnostics)
+            begin_stats();
         State state(d);
         double loss = 0;
         size_t tokens = 0;
@@ -851,9 +1014,20 @@ struct Model : Tape {
                 state = State(d);
             auto chunk = data.substr(i, size_t(len) + 1);
             loss += block(chunk, state, train);
+            if (train && diagnostics && c.kind == "hlrc") {
+                size_t stride = size_t(2 * c.hi + 1) * d;
+                positions += steps.size();
+                for (size_t t = 0; t < steps.size(); ++t) {
+                    total_steps += steps[t];
+                    activations += size_t(steps[t]) * d;
+                    for (int i = 0; i < steps[t]; ++i)
+                        for (int j = 0; j < d; ++j)
+                            saturated += std::abs(history[t * stride + (2 * i + 1) * d + j]) >= .99f;
+                }
+            }
             tokens += chunk.size() - 1;
             if (train && (++n == size_t(batch) || i + chunk.size() == data.size())) {
-                update(lr / tokens);
+                update(lr, tokens);
                 tokens = n = 0;
             }
             if (progress) {
@@ -877,11 +1051,7 @@ struct Model : Tape {
             }
             State tmp = state;
             int u = forward(std::string_view(context).substr(start), tmp).back();
-            V w = x(u);
-            float m = *std::max_element(w.begin(), w.end());
-            for (auto &z : w)
-                z = std::exp(z - m);
-            char ch = char(std::discrete_distribution<int>(w.begin(), w.end())(rng));
+            char ch = char(sampling.sample(x(u), rng));
             context += ch;
             prompt += ch;
         }
@@ -904,23 +1074,46 @@ struct Model : Tape {
                     !std::all_of(v.w.begin(), v.w.end(), [](float z) { return std::isfinite(z); }))
                     throw std::runtime_error("corrupt weights");
             }
+            for (auto &v : tmp) {
+                v.first.clear();
+                v.second.clear();
+                for (int i = 0; i < h.opt.buffers(); ++i) {
+                    auto &buf = i ? v.second : v.first;
+                    buf.resize(v.w.size());
+                    if (!f.read(reinterpret_cast<char *>(buf.data()), buf.size() * sizeof(float)) ||
+                        !std::all_of(buf.begin(), buf.end(), [&](float z) {
+                            return std::isfinite(z) &&
+                                   (!(i || h.opt.method == Optimizer::RMSProp) || z >= 0);
+                        }))
+                        throw std::runtime_error("corrupt optimizer state");
+                }
+            }
             if (f.peek() != EOF)
                 throw std::runtime_error("trailing weights");
             p.swap(tmp);
-            update(0);
+            opt = h.opt;
+            for (auto &v : p)
+                v.refresh(c);
         } else {
             std::ofstream f(path, std::ios::binary);
             f.exceptions(std::ios::badbit | std::ios::failbit);
-            ModelHeader{c, len, batch, lr, epochs, schedule}.write(f);
+            ModelHeader{c, len, batch, lr, epochs, schedule, opt}.write(f);
             for (auto &v : p)
                 f.write(reinterpret_cast<char *>(v.w.data()), v.w.size() * sizeof(float));
+            for (auto &v : p)
+                for (int i = 0; i < opt.buffers(); ++i) {
+                    auto &buf = i ? v.second : v.first;
+                    buf.resize(v.w.size());
+                    f.write(reinterpret_cast<const char *>(buf.data()), buf.size() * sizeof(float));
+                }
             f.close();
         }
     }
     size_t capacity_bytes() const {
         size_t n = 0;
         for (auto &v : p)
-            n += v.w.capacity() + v.g.capacity() + v.cache.capacity();
+            n += v.w.capacity() + v.g.capacity() + v.cache.capacity() + v.first.capacity() +
+                 v.second.capacity();
         for (auto &v : nodes)
             n += v.x.capacity() + v.g.capacity();
         return (n + history.capacity()) * sizeof(float) + steps.capacity() * sizeof(int);
@@ -930,6 +1123,9 @@ struct Model : Tape {
 inline int run(int argc, char **argv) {
     Config c;
     Plateau schedule;
+    Sampling sampling;
+    Optimizer opt;
+    bool diagnostics = false, ablate = false, eval_only = false;
     std::string validation_path;
     double validation_split = 0.10;
     bool compare = false, explicit_path = false, info = false;
@@ -953,18 +1149,46 @@ inline int run(int argc, char **argv) {
                 throw std::invalid_argument(k);
         };
         options.insert(k);
-        if (k == "--lr-scheduler") {
+        if (k == "--evaluate")
+            eval_only = true;
+        else if (k == "--optimizer")
+            opt.select(value());
+        else if (k == "--weight-decay")
+            numeric(opt.decay);
+        else if (k == "--norm-bound") {
+            auto mode = value();
+            if (mode != "classic" && mode != "gram")
+                throw std::invalid_argument("expected classic or gram");
+            opt.tight = mode == "gram";
+        } else if (k == "--diagnostics")
+            diagnostics = true;
+        else if (k == "--ablate")
+            ablate = true;
+        else if (k == "--temperature")
+            numeric(sampling.temperature);
+        else if (k == "--top-k")
+            numeric(sampling.top_k);
+        else if (k == "--top-p")
+            numeric(sampling.top_p);
+        else if (k == "--seed")
+            numeric(sampling.seed);
+        else if (k == "--lr-scheduler") {
             auto mode = value();
             if (mode != "plateau" && mode != "off")
                 throw std::invalid_argument("lr-scheduler must be plateau or off");
             schedule.enabled = mode == "plateau";
-        } else if (k == "--lr-patience") numeric(schedule.patience);
-        else if (k == "--lr-factor") numeric(schedule.factor);
-        else if (k == "--lr-min-delta") numeric(schedule.delta);
-        else if (k == "--min-lr") numeric(schedule.floor);
+        } else if (k == "--lr-patience")
+            numeric(schedule.patience);
+        else if (k == "--lr-factor")
+            numeric(schedule.factor);
+        else if (k == "--lr-min-delta")
+            numeric(schedule.delta);
+        else if (k == "--min-lr")
+            numeric(schedule.floor);
         else if (k == "--validation-file") {
             validation_path = value();
-            if (validation_path.empty()) throw std::invalid_argument("empty validation path");
+            if (validation_path.empty())
+                throw std::invalid_argument("empty validation path");
         } else if (k == "--validation-split") {
             auto fraction = value();
             size_t used = 0;
@@ -1016,6 +1240,13 @@ inline int run(int argc, char **argv) {
         }
     }
     auto cfg = hlrc::parse_cli(args.size(), args.data(), true);
+    sampling.validate();
+    opt.validate();
+    auto initial_lr = [](int method) {
+        return method >= Optimizer::RMSProp ? .001f : method == Optimizer::Momentum ? .01f : .05f;
+    };
+    if (!options.count("--lr"))
+        cfg.lr = initial_lr(opt.method);
     uint64_t previous = 0;
     if (info || cfg.load_weights) {
         if (compare)
@@ -1059,13 +1290,28 @@ inline int run(int argc, char **argv) {
             cfg.lr = h.lr;
         if (cfg.corpus_path.empty() && !options.count("--epochs"))
             cfg.epochs = 0;
+        if (!options.count("--optimizer"))
+            opt.method = h.opt.method;
+        if (!options.count("--norm-bound"))
+            opt.tight = h.opt.tight;
+        if (!options.count("--weight-decay"))
+            opt.decay = h.opt.decay;
+        bool changed = opt.method != h.opt.method;
+        if (changed && !options.count("--lr"))
+            cfg.lr = initial_lr(opt.method);
         const auto &old = h.schedule;
-        if (!options.count("--lr-scheduler")) schedule.enabled = old.enabled;
-        if (!options.count("--lr-patience")) schedule.patience = old.patience;
-        if (!options.count("--lr-factor")) schedule.factor = old.factor;
-        if (!options.count("--lr-min-delta")) schedule.delta = old.delta;
-        if (!options.count("--min-lr")) schedule.floor = old.floor;
-        if (schedule.enabled == old.enabled && schedule.patience == old.patience &&
+        if (!options.count("--lr-scheduler"))
+            schedule.enabled = old.enabled;
+        if (!options.count("--lr-patience"))
+            schedule.patience = old.patience;
+        if (!options.count("--lr-factor"))
+            schedule.factor = old.factor;
+        if (!options.count("--lr-min-delta"))
+            schedule.delta = old.delta;
+        if (!options.count("--min-lr"))
+            schedule.floor = old.floor;
+        if (!changed && opt.tight == h.opt.tight && opt.decay == h.opt.decay &&
+            schedule.enabled == old.enabled && schedule.patience == old.patience &&
             schedule.delta == old.delta && schedule.factor == old.factor &&
             schedule.floor == old.floor && cfg.lr == h.lr)
             schedule = old;
@@ -1077,7 +1323,12 @@ inline int run(int argc, char **argv) {
         cfg.seq_len = h.length;
     }
     schedule.validate();
-    bool inference = cfg.load_weights && !cfg.epochs;
+    if (eval_only) {
+        if (!cfg.load_weights || options.count("--epochs"))
+            throw std::invalid_argument("evaluate requires weights and no epochs");
+        cfg.epochs = 0;
+    }
+    bool inference = cfg.load_weights && !cfg.epochs && !eval_only;
     if (!c.log && c.half)
         throw std::invalid_argument("--half requires log arithmetic");
     if (c.threads < 1 || c.threads > 256 || cfg.dim > 2048 || cfg.seq_len > 1048576 ||
@@ -1086,8 +1337,9 @@ inline int run(int argc, char **argv) {
 #ifdef _OPENMP
     omp_set_num_threads(c.threads);
 #endif
-    auto data = inference ? std::string{} : hlrc::read_file_bytes(cfg.corpus_path);
-    if (!inference && data.size() < (compare ? 20u : 2u))
+    bool separate_eval = eval_only && !validation_path.empty();
+    auto data = (inference || separate_eval) ? std::string{} : hlrc::read_file_bytes(cfg.corpus_path);
+    if (!inference && !separate_eval && data.size() < (compare ? 20u : 2u))
         throw std::invalid_argument("missing or short corpus");
     c.d = cfg.dim;
     std::vector<std::string> kinds{c.kind};
@@ -1098,9 +1350,11 @@ inline int run(int argc, char **argv) {
     size_t split = data.size();
     if (!inference && !validation_path.empty()) {
         external = hlrc::read_file_bytes(validation_path);
-        if (external.size() < 2 || std::filesystem::equivalent(cfg.corpus_path, validation_path) ||
+        if (external.size() < 2 ||
+            (!separate_eval && std::filesystem::equivalent(cfg.corpus_path, validation_path)) ||
             data == external)
-            throw std::invalid_argument("validation requires a separate readable file with at least two bytes");
+            throw std::invalid_argument(
+                "validation requires a separate readable file with at least two bytes");
         validation = external;
     } else if (!inference && validation_split > 0) {
         const size_t held = std::max<size_t>(2, size_t(data.size() * validation_split));
@@ -1112,19 +1366,25 @@ inline int run(int argc, char **argv) {
             std::cerr << "Validation uses the corpus tail. If previously trained on it, "
                          "use --validation-file with unseen text.\n";
     }
-    if (!compare && !inference && schedule.enabled) {
+    if (eval_only && validation.empty())
+        throw std::invalid_argument("evaluate requires a validation split or file");
+    if (!compare && !inference && !eval_only && schedule.enabled) {
         schedule.bind(validation);
         if (validation.empty())
             std::cerr << "No validation data: LR stays fixed.\n";
     }
+    if (ablate && (validation.empty() || compare || c.kind != "hlrc"))
+        throw std::invalid_argument("--ablate requires HLRC training with validation");
     if (compare && validation.empty())
         throw std::invalid_argument("compare requires validation data");
     for (auto kind : kinds) {
         c.kind = kind;
         std::mt19937 rng(42);
-        Model model(c, rng);
+        Model model(c, rng, opt);
+        model.diagnostics = diagnostics;
+        model.sampling = sampling;
         std::string path = explicit_path ? cfg.weights_path : kind + "_v2.bin";
-        if (!compare && !inference && std::filesystem::exists(path) &&
+        if (!compare && !inference && !eval_only && std::filesystem::exists(path) &&
             std::filesystem::equivalent(path, cfg.corpus_path))
             throw std::invalid_argument("weights path points to corpus");
         if (!compare && !external.empty() && std::filesystem::exists(path) &&
@@ -1132,16 +1392,27 @@ inline int run(int argc, char **argv) {
             throw std::invalid_argument("weights path points to validation file");
         if (cfg.load_weights)
             model.weights(path, cfg.seq_len, true);
+        if (model.opt.method != opt.method) {
+            for (auto &v : model.p) {
+                v.first.clear();
+                v.second.clear();
+            }
+            model.opt = opt;
+        }
+        model.opt.tight = opt.tight;
+        model.opt.decay = opt.decay;
         double seconds = 0;
         auto evaluate = [&]() {
             hlrc::Progress progress(kind + " validation", validation.size() - 1, false);
             return model.epoch(validation, cfg.seq_len, 1, 0, false, &progress);
         };
         for (int ep = 0; ep < cfg.epochs; ++ep) {
-            hlrc::Progress progress(kind + " " + std::to_string(ep + 1) + "/" + std::to_string(cfg.epochs),
+            hlrc::Progress progress(kind + " " + std::to_string(ep + 1) + "/" +
+                                        std::to_string(cfg.epochs),
                                     split - 1, ep == 0);
             auto start = hlrc::Clock::now();
-            double loss = model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true, &progress);
+            double loss =
+                model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true, &progress);
             seconds += std::chrono::duration<double>(hlrc::Clock::now() - start).count();
             progress.clear();
             if (!compare) {
@@ -1154,7 +1425,10 @@ inline int run(int argc, char **argv) {
                     next_lr = schedule.next(val_loss, cfg.lr);
                 }
                 row << " lr=" << cfg.lr;
-                if (next_lr != cfg.lr) row << " next_lr=" << next_lr;
+                if (next_lr != cfg.lr)
+                    row << " next_lr=" << next_lr;
+                if (diagnostics)
+                    row << model.stats();
                 cfg.lr = next_lr;
                 std::cout << row.str() << std::endl;
             }
@@ -1164,15 +1438,69 @@ inline int run(int argc, char **argv) {
             params += v.w.size();
         std::ostringstream summary;
         summary << kind << " params=" << params << " buffer_bytes=" << model.capacity_bytes()
-                  << " train_Bps="
-                  << double(split ? split - 1 : 0) * cfg.epochs / std::max(seconds, 1e-9);
+                << " train_Bps=" << double(split ? split - 1 : 0) * cfg.epochs / std::max(seconds, 1e-9);
         if (compare) {
             double loss = evaluate();
             std::cout << summary.str() << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
         } else {
+            if (eval_only) {
+                double loss = evaluate();
+                std::cout << "val_loss=" << loss << " bits_per_byte=" << loss / std::log(2.)
+                          << " perplexity=" << std::exp(loss) << std::endl;
+            }
+            if (ablate && (cfg.epochs || eval_only)) {
+                // Evaluation only: fixed weights, fresh recurrent state for every pass.
+                auto saved = model.c;
+                auto scales = model.decay;
+                auto report = [&](const char *label) {
+                    double loss = evaluate();
+                    std::cout << "ablation=" << label << " val_loss=" << loss << std::endl;
+                    model.c = saved;
+                    model.decay = scales;
+                };
+                model.c.beta = .25f;
+                report("beta_025");
+                model.c.anchors = 0;
+                report("no_anchors");
+                model.c.levels = 0;
+                report("no_L4");
+                model.c.hi = 0;
+                report("no_L3");
+                model.c.carry = false;
+                report("reset_blocks");
+                std::fill(model.decay.begin(), model.decay.end(), .85f);
+                report("single_scale");
+                // Score each target with the immediately preceding byte alone.
+                // With a fresh state there are only 256 distinct inputs.
+                std::vector<std::vector<double>> table(256);
+                double loss = 0;
+                for (size_t i = 0; i + 1 < validation.size(); ++i) {
+                    auto &costs = table[uint8_t(validation[i])];
+                    if (costs.empty()) {
+                        State fresh(model.d);
+                        int node = model.forward(validation.substr(i, 1), fresh).front();
+                        const auto &logits = model.x(node);
+                        float max = *std::max_element(logits.begin(), logits.end());
+                        double sum = 0;
+                        for (float z : logits)
+                            sum += std::exp(z - max);
+                        for (float z : logits)
+                            costs.push_back(max - z + std::log(sum));
+                    }
+                    loss += costs[uint8_t(validation[i + 1])];
+                }
+                std::cout << "ablation=one_byte val_loss=" << loss / (validation.size() - 1)
+                          << std::endl;
+            }
+            if (eval_only)
+                continue;
             if (cfg.epochs)
-                model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + cfg.epochs, schedule);
-            std::cout << summary.str() << "\n" << model.generate(cfg.prompt, cfg.seq_len, cfg.gen_len, rng) << "\n";
+                model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + cfg.epochs,
+                              schedule);
+            if (sampling.seed >= 0)
+                rng.seed(sampling.seed);
+            std::cout << summary.str() << "\n"
+                      << model.generate(cfg.prompt, cfg.seq_len, cfg.gen_len, rng) << "\n";
         }
     }
     return 0;

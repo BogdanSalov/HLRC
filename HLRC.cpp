@@ -1131,6 +1131,7 @@ int main(int argc, char* argv[]) try {
                      "  train     Train from scratch (replaces weights)\n"
                      "  resume    Continue training existing weights\n"
                      "  generate  Generate text without training\n"
+                     "  evaluate  Score saved weights on validation data [--ablate]\n"
                      "  info      Inspect saved weights\n"
                      "  compare   Compare models on a corpus\n"
                      "  hlrc --config FILE.ini  Run a single-mode config\n";

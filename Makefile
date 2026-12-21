@@ -11,3 +11,4 @@ test: hlrc HLRC_tests modern_tests
 	./modern_tests
 	sh checkpoint_test.sh
 	sh config_test.sh
+	sh optimizer_test.sh

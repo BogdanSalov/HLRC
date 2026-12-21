@@ -52,7 +52,34 @@ void check_solver(int dim, float tolerance) {
         near(ref.p[i].g, fast.p[i].g);
 }
 
+void check_training_options() {
+    std::mt19937 rng(42);
+    // Two tokens, summed gradient 0.5, hence a mean gradient of 0.25.
+    for (int method = 0; method <= Optimizer::AdamW; ++method) {
+        Config c;
+        c.d = 3;
+        Optimizer o;
+        o.method = method;
+        Model model(c, rng, o);
+        model.p[0].w[0] = 1;
+        model.p[0].g[0] = .5f;
+        model.update(.01f, 2);
+        float expected[] = {.9975f, .9975f, .9f, .99f, .9899f};
+        assert(std::abs(model.p[0].w[0] - expected[method]) < 1e-6f);
+    }
+    assert(std::abs(gram_bound({1, 1, -1, 1}, 2) - std::sqrt(2.)) < 1e-6);
+    assert(gram_bound({1, 1, 1, 1}, 2) >= 2.);
+    Sampling sampling;
+    sampling.temperature = 0;
+    assert(sampling.sample({-1, 3, 2}, rng) == 1);
+    sampling.temperature = 1;
+    sampling.top_p = .1f;
+    for (int i = 0; i < 20; ++i)
+        assert(sampling.sample({-1, 3, 2}, rng) == 1);
+}
+
 int main() {
+    check_training_options();
 #ifdef _OPENMP
     omp_set_num_threads(3);
 #endif
