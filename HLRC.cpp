@@ -1049,7 +1049,12 @@ void benchmarks() {
 
 }
 
+#include <sstream>
+#include "modern.hpp"
+
 int main(int argc, char* argv[]) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--legacy") { ++argv; --argc; }
+    else if (argc > 1) return modern::run(argc, argv);
     auto cfg = hlrc::parse_cli(argc, argv);
     if (cfg.run_benchmarks) benchmarks();
     std::mt19937 rng(42);

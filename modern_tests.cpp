@@ -1,0 +1,131 @@
+#define main hlrc_program
+#include "HLRC.cpp"
+#undef main
+#include <cassert>
+using namespace modern;
+void near(const V &a, const V &b, float eps = 2e-6f) {
+    assert(a.size() == b.size());
+    for (size_t i = 0; i < a.size(); ++i)
+        assert(std::abs(a[i] - b[i]) < eps);
+}
+int main() {
+#ifdef _OPENMP
+    omp_set_num_threads(3);
+#endif
+    std::mt19937 rng(12);
+    for (float x : {-.1f, 1.f, 0.f, 1e-8f, 100.f})
+        for (float y : {.1f, -1.f, 0.f, 1e-8f, -99.99f})
+            assert(std::abs(Signed<float>(x).plus(Signed<float>(y)) - (x + y)) < 2e-5);
+    for (int n : {1, 2, 3, 7, 32, 65, 127, 512, 4097}) {
+        std::vector<V> data(n, V(3));
+        for (auto &v : data)
+            for (auto &z : v)
+                z = float(rng() % 100) / 100;
+        V a{.25f, .85f, .99998474f}, initial{.3f, .4f, .2f};
+        auto s = scan(data, a, initial, false), p = scan(data, a, initial, true);
+        for (int i = 0; i < n; ++i)
+            near(s[i], p[i], .0001f);
+    }
+    Config cfg;
+    cfg.d = 9;
+    cfg.hi = 4;
+    cfg.tol = 0;
+    Model m(cfg, rng);
+    State s(9);
+    auto y = m.forward("abcdef", s);
+    V prefix = m.x(y[2]);
+    State other(9);
+    auto alt = m.forward("abcxyz", other);
+    near(prefix, m.x(alt[2]));
+    State pieces(9);
+    m.forward("ab", pieces);
+    m.forward("cdef", pieces);
+    near(s.h, pieces.h);
+    assert(s.keys == pieces.keys);
+    // Compare every output including the parallel refinement of 32 odd positions.
+    std::string sample;
+    for (int i = 0; i < 65; ++i)
+        sample += char(i);
+    State parallel(9), sequential(9);
+    std::vector<V> reference;
+    for (auto id : m.forward(sample, parallel))
+        reference.push_back(m.x(id));
+    m.c.parallel = false;
+    auto result = m.forward(sample, sequential);
+    for (size_t i = 0; i < result.size(); ++i)
+        near(reference[i], m.x(result[i]));
+    m.c.parallel = true;
+
+    // A novel byte well inside a stream must be retained across block boundaries.
+    Config keyCfg = cfg;
+    keyCfg.anchors = 2;
+    Model keyModel(keyCfg, rng);
+    auto &emb = keyModel.p[0];
+    std::fill(emb.w.begin(), emb.w.end(), 0.f);
+    emb.w[0] = .05f;
+    emb.w[10] = 1.f;
+    keyModel.update(0);
+    State bank(9);
+    std::string chunk(32, char(0));
+    keyModel.forward(chunk, bank);
+    chunk[15] = 1;
+    keyModel.forward(chunk, bank);
+    chunk[15] = 0;
+    keyModel.forward(chunk, bank);
+    assert(bank.keys.size() == 2);
+    assert(std::any_of(bank.keys.begin(), bank.keys.end(), [](const auto &k){return k.second[1] == 1;}));
+
+    State state(9);
+    const char *text = "abacdefg";
+    m.block(text, state, true);
+    std::vector<V> grads;
+    for (auto &v : m.p)
+        grads.push_back(v.g);
+    auto loss = [&]() {
+        State tmp(9);
+        for (auto &v : m.p)
+            v.refresh(cfg);
+        return m.block(text, tmp, false);
+    };
+    for (size_t i = 0; i < m.p.size(); ++i) {
+        auto &grad = grads[i];
+        int j = std::max_element(grad.begin(), grad.end(),
+                                 [](float a, float b) { return std::abs(a) < std::abs(b); }) -
+                grad.begin();
+        assert(std::abs(grad[j]) > 1e-6);
+        auto &w = m.p[i].w[j];
+        float orig = w;
+        w = orig + .002f;
+        double a = loss();
+        w = orig - .002f;
+        double b = loss();
+        w = orig;
+        double numeric = (a - b) / .004;
+        std::cout << "param " << i << " gradient " << grad[j] << " numerical " << numeric << "\n";
+        assert(std::abs(numeric - grad[j]) < .00025);
+    }
+    m.update(0);
+    auto path = std::filesystem::temp_directory_path() /
+                ("modern-" + std::to_string(hlrc::Clock::now().time_since_epoch().count()));
+    m.weights(path.string(), 7, false);
+    Model copy(cfg, rng);
+    copy.weights(path.string(), 7, true);
+    std::filesystem::remove(path);
+    auto seed = rng;
+    assert(m.generate("ab", 7, 12, rng) == copy.generate("ab", 7, 12, seed));
+    cfg.tol = 100;
+    Model early(cfg, rng);
+    State st(9);
+    early.forward("a", st);
+    assert(early.iterations == 2);
+    for (int j : {0, 4, 8}) {
+        std::vector<V> impulse(65537, V(9));
+        impulse[0][j] = 1;
+        auto res = scan(impulse, m.decay, V(9), true);
+        int t = std::lround(-1 / std::log(m.decay[j]));
+        float ratio = res[t][j] / res[0][j];
+        assert(std::abs(ratio - std::pow(m.decay[j], t)) < .001);
+        std::cout << "lag " << t << " retained " << ratio << "\n";
+    }
+    std::cout << "OK\n";
+}
