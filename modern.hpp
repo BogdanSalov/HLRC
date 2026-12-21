@@ -294,6 +294,38 @@ struct Param {
     }
 };
 
+// Update independent columns together; never horizontally reduce the gradients.
+#ifdef HLRC_X86
+__attribute__((target("avx2"))) inline void backward_avx(const float *w, float *dw, const float *src,
+                                                         const float *dy, float *dx, int d, int rows) {
+    for (int i = 0; i < rows; ++i, w += d, dw += d) {
+        const __m256 scale = _mm256_set1_ps(dy[i]);
+        int j = 0;
+        for (; j + 8 <= d; j += 8) {
+            _mm256_storeu_ps(dx + j, _mm256_add_ps(_mm256_loadu_ps(dx + j),
+                                                   _mm256_mul_ps(scale, _mm256_loadu_ps(w + j))));
+            _mm256_storeu_ps(dw + j, _mm256_add_ps(_mm256_loadu_ps(dw + j),
+                                                   _mm256_mul_ps(scale, _mm256_loadu_ps(src + j))));
+        }
+        for (; j < d; ++j) {
+            dx[j] += dy[i] * w[j];
+            dw[j] += dy[i] * src[j];
+        }
+    }
+}
+#endif
+inline void dense_backward(Param &p, const float *src, const float *dy, float *dx, int d, int rows) {
+#ifdef HLRC_X86
+    if (__builtin_cpu_supports("avx2"))
+        return backward_avx(p.cache.data(), p.g.data(), src, dy, dx, d, rows);
+#endif
+    for (int i = 0; i < rows; ++i)
+        for (int j = 0; j < d; ++j) {
+            dx[j] += dy[i] * p.cache[i * d + j];
+            p.g[i * d + j] += dy[i] * src[j];
+        }
+}
+
 // Vector reverse-mode tape. Node indices remain valid when storage grows.
 struct Tape {
     struct Node {
@@ -309,13 +341,16 @@ struct Tape {
         used = 0;
         ops.clear();
     }
-    int put(const V &v) {
-        if (used == nodes.size())
-            nodes.emplace_back();
-        auto &p = nodes[used];
-        p.x = v;
-        p.g.assign(v.size(), 0);
+    int allocate(size_t size) {
+        if (used == nodes.size()) nodes.emplace_back();
+        nodes[used].x.resize(size);
+        nodes[used].g.assign(size, 0);
         return used++;
+    }
+    int put(const V &v) {
+        int id = allocate(v.size());
+        nodes[id].x = v;
+        return id;
     }
     V &x(int i) { return nodes[i].x; }
     V &g(int i) { return nodes[i].g; }
@@ -324,7 +359,8 @@ struct Tape {
             (*it)();
     }
     int row(Param &p, int i, int d) {
-        int u = put(V(p.cache.begin() + i * d, p.cache.begin() + (i + 1) * d));
+        int u = allocate(d);
+        std::copy_n(p.cache.data() + i * d, d, x(u).data());
         ops.emplace_back([=, &p] {
             for (int j = 0; j < d; ++j)
                 p.g[i * d + j] += g(u)[j];
@@ -338,11 +374,7 @@ struct Tape {
             y[i] = dot(&p.cache[i * d], x(a).data(), d);
         int u = put(y);
         ops.emplace_back([=, &p] {
-            for (int i = 0; i < m; ++i)
-                for (int j = 0; j < d; ++j) {
-                    g(a)[j] += g(u)[i] * p.cache[i * d + j];
-                    p.g[i * d + j] += g(u)[i] * x(a)[j];
-                }
+            dense_backward(p, x(a).data(), g(u).data(), g(a).data(), d, m);
         });
         return u;
     }
@@ -501,20 +533,95 @@ struct Model : Tape {
         });
         return states;
     }
-    int solve(int a, int bias) {
-        int z = a;
-        for (int i = 1; i <= c.hi; ++i) {
-            int next = add(z, act(add(add(linear(p[2], z), a), bias)), .65f, .35f);
-            V delta = x(next);
-            for (int j = 0; j < d; ++j)
-                delta[j] -= x(z)[j];
-            ++iterations;
-            bool done = i >= c.lo && norm(delta) < c.tol * (norm(x(z)) + 1e-8f);
-            z = next;
-            if (done)
-                break;
+    // One contiguous history per position: z0, tanh0, z1, tanh1, ...
+    // Retained across blocks. Only the actual iteration count is replayed.
+    V history;
+    IDs steps;
+    IDs solve_block(const IDs &inputs, int bias) {
+        const int n = inputs.size();
+        const size_t stride = size_t(2 * c.hi + 1) * d;
+        history.resize(stride * n);
+        steps.resize(n);
+        IDs outputs(n);
+        for (auto &id : outputs)
+            id = allocate(d);
+        const float *weights = p[2].cache.data(), *offset = x(bias).data();
+#ifdef _OPENMP
+#pragma omp parallel if (c.parallel && n >= 16)
+#endif
+        {
+            V delta(d);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int t = 0; t < n; ++t) {
+                const float *a = x(inputs[t]).data();
+                float *z = history.data() + t * stride;
+                std::copy_n(a, d, z);
+                for (int i = 1; i <= c.hi; ++i) {
+                    float *v = z + d, *next = v + d;
+                    for (int j = 0; j < d; ++j) {
+                        v[j] = std::tanh((dot(weights + j * d, z, d) + a[j]) + offset[j]);
+                        next[j] = .65f * z[j] + .35f * v[j];
+                        delta[j] = next[j] - z[j];
+                    }
+                    steps[t] = i;
+                    bool done = i >= c.lo && norm(delta) < c.tol * (std::sqrt(dot(z, z, d)) + 1e-8f);
+                    z = next;
+                    if (done)
+                        break;
+                }
+                std::copy_n(z, d, x(outputs[t]).data());
+            }
         }
-        return z;
+        iterations = std::accumulate(steps.begin(), steps.end(), iterations);
+        ops.emplace_back([this, inputs, outputs, bias, stride, n] {
+            V grad(d), prev(d), pre(d);
+            // Shared weight and bias gradients follow the original reverse tape order.
+            for (int t = n - 1; t >= 0; --t) {
+                grad = g(outputs[t]);
+                float *ga = g(inputs[t]).data(), *gb = g(bias).data();
+                for (int i = steps[t] - 1; i >= 0; --i) {
+                    const float *z = history.data() + t * stride + 2 * i * d;
+                    const float *v = z + d;
+                    // The first iterate aliases the input, including its accumulated gradient.
+                    float *gz = i ? prev.data() : ga;
+                    for (int j = 0; j < d; ++j) {
+                        if (i)
+                            gz[j] = .65f * grad[j];
+                        else
+                            gz[j] += .65f * grad[j];
+                        pre[j] = (.35f * grad[j]) * (1 - v[j] * v[j]);
+                        gb[j] += pre[j];
+                        ga[j] += pre[j];
+                    }
+                    dense_backward(p[2], z, pre.data(), gz, d, d);
+                    grad.swap(prev);
+                }
+            }
+        });
+        return outputs;
+    }
+
+    IDs project(const IDs &input) {
+        IDs out(input.size());
+        for (auto &id : out)
+            id = allocate(256);
+        const float *w = p[1].cache.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (c.parallel && input.size() >= 32)
+#endif
+        for (int t = 0; t < int(input.size()); ++t) {
+            const float *src = x(input[t]).data();
+            float *dst = x(out[t]).data();
+            for (int i = 0; i < 256; ++i)
+                dst[i] = dot(w + i * d, src, d);
+        }
+        ops.emplace_back([this, input, out] {
+            for (int t = int(input.size()) - 1; t >= 0; --t)
+                dense_backward(p[1], x(input[t]).data(), g(out[t]).data(), g(input[t]).data(), d, 256);
+        });
+        return out;
     }
     void refine(IDs &y, int step) {
         if (!step)
@@ -524,7 +631,7 @@ struct Model : Tape {
         for (int t = step; t < int(y.size()); t += 2 * step) {
             src.push_back(y[t - step]);
             old.push_back(y[t]);
-            y[t] = put(V(d));
+            y[t] = allocate(d);
             out.push_back(y[t]);
         }
         int count = out.size();
@@ -540,16 +647,15 @@ struct Model : Tape {
             }
         }
         ops.emplace_back([=, values = std::move(values)] {
-            for (int i = 0; i < count; ++i)
+            V grad(d);
+            for (int i = 0; i < count; ++i) {
                 for (int j = 0; j < d; ++j) {
                     float u = g(out[i])[j], v = values[i][j];
                     g(old[i])[j] += (1 - c.beta) * u;
-                    float grad = u * c.beta * (1 - v * v);
-                    for (int k = 0; k < d; ++k) {
-                        p[3].g[j * d + k] += grad * x(src[i])[k];
-                        g(src[i])[k] += grad * p[3].cache[j * d + k];
-                    }
+                    grad[j] = u * c.beta * (1 - v * v);
                 }
+                dense_backward(p[3], x(src[i]).data(), grad.data(), g(src[i]).data(), d, d);
+            }
         });
         refine(y, step / 2);
     }
@@ -591,12 +697,13 @@ struct Model : Tape {
                 }
             if (!keys.empty())
                 h = add(h, attend(a, keys, keys, true));
-            y.push_back(solve(h, bias));
+            y.push_back(h);
         }
         state.h = x(states.back());
         state.keys.clear();
         for (auto k : bank)
             state.keys.emplace_back(k.first, x(k.second));
+        y = solve_block(y, bias);
         if (c.levels)
             refine(y, 1 << (c.levels - 1));
         return y;
@@ -635,9 +742,7 @@ struct Model : Tape {
         for (unsigned char ch : bytes)
             inputs.push_back(row(p[0], ch, d));
         auto y = c.kind == "hlrc" ? full(inputs, state) : control(inputs, state);
-        for (int &a : y)
-            a = linear(p[1], a);
-        return y;
+        return project(y);
     }
     double block(std::string_view bytes, State &state, bool train) {
         if (bytes.size() < 2)
@@ -745,7 +850,7 @@ struct Model : Tape {
             n += v.w.capacity() + v.g.capacity() + v.cache.capacity();
         for (auto &v : nodes)
             n += v.x.capacity() + v.g.capacity();
-        return n * sizeof(float);
+        return (n + history.capacity()) * sizeof(float) + steps.capacity() * sizeof(int);
     }
 };
 

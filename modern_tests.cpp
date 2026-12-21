@@ -8,10 +8,56 @@ void near(const V &a, const V &b, float eps = 2e-6f) {
     for (size_t i = 0; i < a.size(); ++i)
         assert(std::abs(a[i] - b[i]) < eps);
 }
+// Compare fused iterations with the original primitive-by-primitive tape.
+void check_solver(int dim, float tolerance) {
+    Config cfg;
+    cfg.d = dim;
+    cfg.tol = tolerance;
+    std::mt19937 seed(91), copy = seed;
+    Model ref(cfg, seed), fast(cfg, copy);
+    auto run = [&](Model &m, bool fused) {
+        int bias = m.row(m.p[4], 0, dim);
+        IDs inputs, outputs;
+        for (int i = 0; i < 33; ++i)
+            inputs.push_back(m.row(m.p[0], i, dim));
+        if (fused) {
+            outputs = m.solve_block(inputs, bias);
+        } else {
+            for (int a : inputs) {
+                int z = a;
+                for (int i = 1; i <= cfg.hi; ++i) {
+                    int v = m.act(m.add(m.add(m.linear(m.p[2], z), a), bias));
+                    int next = m.add(z, v, .65f, .35f);
+                    V delta = m.x(next);
+                    for (int j = 0; j < dim; ++j)
+                        delta[j] -= m.x(z)[j];
+                    ++m.iterations;
+                    bool done = i >= cfg.lo && norm(delta) < cfg.tol * (norm(m.x(z)) + 1e-8f);
+                    z = next;
+                    if (done) break;
+                }
+                outputs.push_back(z);
+            }
+        }
+        for (size_t i = 0; i < outputs.size(); ++i)
+            m.g(outputs[i]) = m.x(inputs[i]);
+        m.back();
+        return outputs;
+    };
+    auto a = run(ref, false), b = run(fast, true);
+    assert(ref.iterations == fast.iterations);
+    for (size_t i = 0; i < a.size(); ++i)
+        near(ref.x(a[i]), fast.x(b[i]));
+    for (size_t i = 0; i < ref.p.size(); ++i)
+        near(ref.p[i].g, fast.p[i].g);
+}
+
 int main() {
 #ifdef _OPENMP
     omp_set_num_threads(3);
 #endif
+    check_solver(9, .01f);
+    check_solver(64, .0001f);
     std::mt19937 rng(12);
     for (float x : {-.1f, 1.f, 0.f, 1e-8f, 100.f})
         for (float y : {.1f, -1.f, 0.f, 1e-8f, -99.99f})
