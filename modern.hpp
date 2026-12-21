@@ -1,6 +1,7 @@
 #pragma once
 #include <deque>
 #include <functional>
+#include <set>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -113,6 +114,160 @@ struct Config {
     bool half = false, parallel = true, carry = true, multi = true, static_keys = false, log = true;
     std::string kind = "hlrc";
 };
+// Native-endian FP32, as in HLRC2. Reject incompatible hosts before allocating weights.
+struct ModelHeader {
+    Config config;
+    int length = 64, batch = 64;
+    float lr = .05f;
+    uint64_t epochs = 0;
+    int version = 3;
+
+    uint32_t count() const {
+        uint32_t d = config.d;
+        return 512 * d + (config.kind == "gru" || config.kind == "transformer" ? 6 : 2) * d * d +
+               (config.kind == "hlrc" ? d : 0);
+    }
+    void validate() const {
+        const auto &a = config;
+        if ((a.kind != "hlrc" && a.kind != "rnn" && a.kind != "gru" && a.kind != "transformer") ||
+            a.d < 1 || a.d > 2048 || length < 2 || length > 1048576 || batch < 1 || !std::isfinite(lr) ||
+            lr < 0 || !std::isfinite(a.tol) || a.tol < 0 || !(a.beta >= 0 && a.beta <= 1) ||
+            a.anchors < 0 || a.levels < 0 || a.levels > 20 || a.lo < 1 || a.hi < a.lo || a.hi > 512 ||
+            a.threads < 1 || a.threads > 256 || (a.half && !a.log))
+            throw std::runtime_error("invalid model header");
+    }
+    // Explicit field order: no struct padding, pointers or implementation-defined bool sizes.
+    void write(std::ostream &out) const {
+        validate();
+        auto word = [&](uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
+        auto real = [&](float v) { out.write(reinterpret_cast<const char *>(&v), 4); };
+        out.write("HLRCBIN3", 8);
+        word(96);
+        word(0x01020304);
+        word(256);
+        word(32);
+        word(count());
+        char kind[12] = {};
+        std::copy(config.kind.begin(), config.kind.end(), kind);
+        out.write(kind, 12);
+        word(config.d);
+        word(length);
+        word(config.anchors);
+        word(config.levels);
+        word(config.lo);
+        word(config.hi);
+        real(config.tol);
+        real(config.beta);
+        word(config.multi | config.static_keys << 1 | config.carry << 2 | config.half << 3 |
+             config.log << 4 | config.parallel << 5);
+        word(config.threads);
+        word(batch);
+        real(lr);
+        word(uint32_t(epochs));
+        word(uint32_t(epochs >> 32));
+    }
+    static ModelHeader read(std::istream &in) {
+        static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+        ModelHeader h;
+        auto &a = h.config;
+        auto fail = []() { throw std::runtime_error("invalid or unsupported weights header"); };
+        auto word = [&]() {
+            uint32_t v;
+            if (!in.read(reinterpret_cast<char *>(&v), 4))
+                fail();
+            return v;
+        };
+        auto integer = [&]() {
+            auto v = word();
+            if (v > INT_MAX)
+                fail();
+            return int(v);
+        };
+        auto real = [&]() {
+            float v;
+            if (!in.read(reinterpret_cast<char *>(&v), 4))
+                fail();
+            return v;
+        };
+        char magic[8];
+        if (!in.read(magic, 8))
+            fail();
+        if (std::string_view(magic, 8) == "HLRCBIN3") {
+            if (word() != 96 || word() != 0x01020304 || word() != 256 || word() != 32)
+                fail();
+            uint32_t n = word();
+            char kind[12];
+            if (!in.read(kind, 12))
+                fail();
+            a.kind.assign(kind, std::find(kind, kind + 12, '\0'));
+            a.d = integer();
+            h.length = integer();
+            a.anchors = integer();
+            a.levels = integer();
+            a.lo = integer();
+            a.hi = integer();
+            a.tol = real();
+            a.beta = real();
+            auto flags = word();
+            if (flags > 63)
+                fail();
+            a.multi = flags & 1;
+            a.static_keys = flags & 2;
+            a.carry = flags & 4;
+            a.half = flags & 8;
+            a.log = flags & 16;
+            a.parallel = flags & 32;
+            a.threads = integer();
+            h.batch = integer();
+            h.lr = real();
+            h.epochs = word();
+            h.epochs |= uint64_t(word()) << 32;
+            if (n != h.count())
+                fail();
+        } else if (std::string_view(magic, 6) == "HLRC2 ") {
+            h.version = 2;
+            in.seekg(0);
+            char line[512];
+            if (!in.getline(line, sizeof line))
+                fail();
+            std::istringstream s(line);
+            std::string tag, flags, extra;
+            if (!(s >> tag >> a.kind >> a.d >> h.length >> a.anchors >> a.levels >> a.lo >> a.hi >>
+                  a.tol >> a.beta >> flags) ||
+                flags.size() != 5 || flags.find_first_not_of("01") != std::string::npos || (s >> extra))
+                fail();
+            a.multi = flags[0] == '1';
+            a.static_keys = flags[1] == '1';
+            a.carry = flags[2] == '1';
+            a.half = flags[3] == '1';
+            a.log = flags[4] == '1';
+        } else if (std::string_view(magic, 8) == "HLRCWT01") {
+            throw std::runtime_error("HLRCWT01 requires --legacy");
+        } else
+            fail();
+        h.validate();
+        auto start = in.tellg();
+        in.seekg(0, std::ios::end);
+        if (!in || in.tellg() - start != std::streamoff(h.count()) * 4)
+            throw std::runtime_error("incorrect weights size");
+        in.seekg(start);
+        return h;
+    }
+    void show() const {
+        const auto &a = config;
+        std::cout << "version=" << version << " model=" << a.kind << " dim=" << a.d
+                  << " seq_len=" << length << " vocab=256 fp32 params=" << count()
+                  << " anchors=" << a.anchors << " levels=" << a.levels << " min_iters=" << a.lo
+                  << " max_iters=" << a.hi << " tol=" << a.tol << " beta=" << a.beta
+                  << " multi=" << a.multi << " static=" << a.static_keys << " carry=" << a.carry
+                  << " half=" << a.half << " log=" << a.log;
+        if (version == 3)
+            std::cout << " parallel=" << a.parallel << " threads=" << a.threads
+                      << " batch_size=" << batch << " lr=" << lr << " trained_epochs=" << epochs;
+        std::cout << '\n';
+    }
+};
+
 struct Param {
     V w, g, cache;
     Param(int n, std::mt19937 &rng, float sd) : w(n), g(n) {
@@ -549,18 +704,16 @@ struct Model : Tape {
         }
         return prompt;
     }
-    std::string header(int len) const {
-        std::ostringstream s;
-        s << "HLRC2 " << c.kind << " " << d << " " << len << " " << c.anchors << " " << c.levels << " "
-          << c.lo << " " << c.hi << " " << std::setprecision(9) << c.tol << " " << c.beta << " "
-          << c.multi << c.static_keys << c.carry << c.half << c.log;
-        return s.str();
-    }
-    void weights(const std::string &path, int len, bool load) {
+    void weights(const std::string &path, int len, bool load, int batch = 64, float lr = .05f,
+                 uint64_t epochs = 0) {
         if (load) {
             std::ifstream f(path, std::ios::binary);
-            std::string h;
-            if (!std::getline(f, h) || h != header(len))
+            auto h = ModelHeader::read(f);
+            const auto &a = h.config;
+            if (h.length != len || a.kind != c.kind || a.d != d || a.anchors != c.anchors ||
+                a.levels != c.levels || a.lo != c.lo || a.hi != c.hi || a.tol != c.tol ||
+                a.beta != c.beta || a.multi != c.multi || a.static_keys != c.static_keys ||
+                a.carry != c.carry || a.half != c.half || a.log != c.log)
                 throw std::runtime_error("incompatible weights/config");
             auto tmp = p;
             for (auto &v : tmp) {
@@ -575,7 +728,7 @@ struct Model : Tape {
         } else {
             std::ofstream f(path, std::ios::binary);
             f.exceptions(std::ios::badbit | std::ios::failbit);
-            f << header(len) << '\n';
+            ModelHeader{c, len, batch, lr, epochs}.write(f);
             for (auto &v : p)
                 f.write(reinterpret_cast<char *>(v.w.data()), v.w.size() * sizeof(float));
             f.close();
@@ -593,7 +746,8 @@ struct Model : Tape {
 
 inline int run(int argc, char **argv) {
     Config c;
-    bool compare = false, explicit_path = false;
+    bool compare = false, explicit_path = false, info = false;
+    std::set<std::string> options;
     std::vector<char *> args{argv[0]};
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
@@ -612,7 +766,10 @@ inline int run(int argc, char **argv) {
             if (used != s.size() || !std::isfinite(dst))
                 throw std::invalid_argument(k);
         };
-        if (k == "--compare")
+        options.insert(k);
+        if (k == "--info")
+            info = true;
+        else if (k == "--compare")
             compare = true;
         else if (k == "--model")
             c.kind = value();
@@ -654,7 +811,58 @@ inline int run(int argc, char **argv) {
             }
         }
     }
-    auto cfg = hlrc::parse_cli(args.size(), args.data());
+    auto cfg = hlrc::parse_cli(args.size(), args.data(), true);
+    uint64_t previous = 0;
+    if (info || cfg.load_weights) {
+        if (compare)
+            throw std::invalid_argument("cannot compare a checkpoint");
+        if (!explicit_path)
+            cfg.weights_path = c.kind + "_v2.bin";
+        explicit_path = true;
+        std::ifstream file(cfg.weights_path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("cannot open " + cfg.weights_path);
+        auto h = ModelHeader::read(file);
+        h.show();
+        if (info)
+            return 0;
+        auto &saved = h.config;
+        auto check = [&](const char *key, auto supplied, auto stored) {
+            if (options.count(key) && supplied != stored)
+                throw std::invalid_argument(std::string("checkpoint conflicts with ") + key);
+        };
+        check("--dim", cfg.dim, saved.d);
+        check("--seq-len", cfg.seq_len, h.length);
+        check("--model", c.kind, saved.kind);
+        check("--anchors", c.anchors, saved.anchors);
+        check("--levels", c.levels, saved.levels);
+        check("--min-iters", c.lo, saved.lo);
+        check("--max-iters", c.hi, saved.hi);
+        check("--tol", c.tol, saved.tol);
+        check("--beta", c.beta, saved.beta);
+        check("--single-scale", c.multi, saved.multi);
+        check("--reset", c.carry, saved.carry);
+        check("--static", c.static_keys, saved.static_keys);
+        check("--half", c.half, saved.half);
+        check("--no-log", c.log, saved.log);
+        if (options.count("--threads"))
+            saved.threads = c.threads;
+        if (options.count("--serial"))
+            saved.parallel = false;
+        if (!options.count("--batch-size"))
+            cfg.batch_size = h.batch;
+        if (!options.count("--lr"))
+            cfg.lr = h.lr;
+        if (cfg.corpus_path.empty() && !options.count("--epochs"))
+            cfg.epochs = 0;
+        previous = h.epochs;
+        if (previous > UINT64_MAX - uint64_t(cfg.epochs))
+            throw std::invalid_argument("epoch overflow");
+        c = saved;
+        cfg.dim = c.d;
+        cfg.seq_len = h.length;
+    }
+    bool inference = cfg.load_weights && !cfg.epochs;
     if (!c.log && c.half)
         throw std::invalid_argument("--half requires log arithmetic");
     if (c.threads < 1 || c.threads > 256 || cfg.dim > 2048 || cfg.seq_len > 1048576 ||
@@ -663,8 +871,8 @@ inline int run(int argc, char **argv) {
 #ifdef _OPENMP
     omp_set_num_threads(c.threads);
 #endif
-    auto data = hlrc::read_file_bytes(cfg.corpus_path);
-    if (data.size() < (compare ? 20u : 2u))
+    auto data = inference ? std::string{} : hlrc::read_file_bytes(cfg.corpus_path);
+    if (!inference && data.size() < (compare ? 20u : 2u))
         throw std::invalid_argument("missing or short corpus");
     c.d = cfg.dim;
     std::vector<std::string> kinds{c.kind};
@@ -677,7 +885,7 @@ inline int run(int argc, char **argv) {
         std::mt19937 rng(42);
         Model model(c, rng);
         std::string path = explicit_path ? cfg.weights_path : kind + "_v2.bin";
-        if (!compare && std::filesystem::exists(path) &&
+        if (!compare && !inference && std::filesystem::exists(path) &&
             std::filesystem::equivalent(path, cfg.corpus_path))
             throw std::invalid_argument("weights path points to corpus");
         if (cfg.load_weights)
@@ -693,13 +901,14 @@ inline int run(int argc, char **argv) {
         for (auto &v : model.p)
             params += v.w.size();
         std::cout << kind << " params=" << params << " buffer_bytes=" << model.capacity_bytes()
-                  << " train_Bps=" << double(split - 1) * cfg.epochs / std::max(seconds, 1e-9);
+                  << " train_Bps="
+                  << double(split ? split - 1 : 0) * cfg.epochs / std::max(seconds, 1e-9);
         if (compare) {
             double loss = model.epoch(all.substr(split), cfg.seq_len, 1, 0, false);
             std::cout << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
         } else {
             if (cfg.epochs)
-                model.weights(path, cfg.seq_len, false);
+                model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + cfg.epochs);
             std::cout << "\n" << model.generate(cfg.prompt, cfg.seq_len, cfg.gen_len, rng) << "\n";
         }
     }

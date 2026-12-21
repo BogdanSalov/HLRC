@@ -792,7 +792,7 @@ struct TrainCliConfig {
     float lr = 0.05f;
 };
 
-inline TrainCliConfig parse_cli(int argc, char** argv) {
+inline TrainCliConfig parse_cli(int argc, char** argv, bool allow_inference = false) {
     TrainCliConfig cfg;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -826,7 +826,7 @@ inline TrainCliConfig parse_cli(int argc, char** argv) {
         cfg.seq_len > INT_MAX / cfg.dim - 1 || cfg.seq_len > INT_MAX / 2 ||
         cfg.batch_size < 1 || cfg.gen_len < 0 || cfg.epochs < 0 ||
         !std::isfinite(cfg.lr) || cfg.lr < 0 || cfg.weights_path.empty() ||
-        (cfg.corpus_path.empty() && (cfg.load_weights || !cfg.run_benchmarks)))
+        (!allow_inference && cfg.corpus_path.empty() && (cfg.load_weights || !cfg.run_benchmarks)))
         throw std::invalid_argument("invalid training arguments or missing --corpus");
     if (cfg.stride <= 0) cfg.stride = cfg.seq_len;
     return cfg;
