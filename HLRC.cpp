@@ -1122,8 +1122,15 @@ void benchmarks() {
 }
 
 #include "modern.hpp"
+#include "run_config.hpp"
 
 int main(int argc, char* argv[]) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--config") {
+        auto options = run_config::expand(argc, argv);
+        std::vector<char*> args;
+        for (auto& option : options) args.push_back(option.data());
+        return modern::run(args.size(), args.data());
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--legacy") { ++argv; --argc; }
     else if (argc > 1) return modern::run(argc, argv);
     auto cfg = hlrc::parse_cli(argc, argv);

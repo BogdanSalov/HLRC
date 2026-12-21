@@ -2,11 +2,12 @@ CXXFLAGS ?= -O2 -Wall -Wextra -Werror -std=c++17
 OMP ?= -fopenmp
 .PHONY: test all
 all: hlrc
-hlrc: HLRC.cpp modern.hpp
+hlrc: HLRC.cpp modern.hpp run_config.hpp
 	$(CXX) $(CXXFLAGS) $(OMP) -pthread $< -o $@
-%_tests: %_tests.cpp HLRC.cpp modern.hpp
+%_tests: %_tests.cpp HLRC.cpp modern.hpp run_config.hpp
 	$(CXX) $(CXXFLAGS) $(OMP) -pthread $< -o $@
 test: hlrc HLRC_tests modern_tests
 	./HLRC_tests
 	./modern_tests
 	sh checkpoint_test.sh
+	sh config_test.sh
