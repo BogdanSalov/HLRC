@@ -856,6 +856,8 @@ struct Model : Tape {
 
 inline int run(int argc, char **argv) {
     Config c;
+    std::string validation_path;
+    double validation_split = 0.10;
     bool compare = false, explicit_path = false, info = false;
     std::set<std::string> options;
     std::vector<char *> args{argv[0]};
@@ -877,7 +879,16 @@ inline int run(int argc, char **argv) {
                 throw std::invalid_argument(k);
         };
         options.insert(k);
-        if (k == "--info")
+        if (k == "--validation-file") {
+            validation_path = value();
+            if (validation_path.empty()) throw std::invalid_argument("empty validation path");
+        } else if (k == "--validation-split") {
+            auto fraction = value();
+            size_t used = 0;
+            validation_split = std::stod(fraction, &used);
+            if (used != fraction.size() || !(validation_split >= 0 && validation_split < 1))
+                throw std::invalid_argument("validation-split must be in [0, 1)");
+        } else if (k == "--info")
             info = true;
         else if (k == "--compare")
             compare = true;
@@ -988,8 +999,27 @@ inline int run(int argc, char **argv) {
     std::vector<std::string> kinds{c.kind};
     if (compare)
         kinds = {"hlrc", "rnn", "gru", "transformer"};
-    size_t split = compare ? data.size() - data.size() / 10 : data.size();
-    std::string_view all(data);
+    std::string external;
+    std::string_view all(data), validation;
+    size_t split = data.size();
+    if (!inference && !validation_path.empty()) {
+        external = hlrc::read_file_bytes(validation_path);
+        if (external.size() < 2 || std::filesystem::equivalent(cfg.corpus_path, validation_path) ||
+            data == external)
+            throw std::invalid_argument("validation requires a separate readable file with at least two bytes");
+        validation = external;
+    } else if (!inference && validation_split > 0) {
+        const size_t held = std::max<size_t>(2, size_t(data.size() * validation_split));
+        if (held > data.size() - 2)
+            throw std::invalid_argument("corpus too short for validation, use --validation-split 0");
+        split -= held;
+        validation = all.substr(split);
+        if (cfg.load_weights)
+            std::cerr << "Validation uses the corpus tail. If previously trained on it, "
+                         "use --validation-file with unseen text.\n";
+    }
+    if (compare && validation.empty())
+        throw std::invalid_argument("compare requires validation data");
     for (auto kind : kinds) {
         c.kind = kind;
         std::mt19937 rng(42);
@@ -998,18 +1028,30 @@ inline int run(int argc, char **argv) {
         if (!compare && !inference && std::filesystem::exists(path) &&
             std::filesystem::equivalent(path, cfg.corpus_path))
             throw std::invalid_argument("weights path points to corpus");
+        if (!compare && !external.empty() && std::filesystem::exists(path) &&
+            std::filesystem::equivalent(path, validation_path))
+            throw std::invalid_argument("weights path points to validation file");
         if (cfg.load_weights)
             model.weights(path, cfg.seq_len, true);
-        auto start = hlrc::Clock::now();
+        double seconds = 0;
+        auto evaluate = [&]() {
+            hlrc::Progress progress(kind + " validation", validation.size() - 1, false);
+            return model.epoch(validation, cfg.seq_len, 1, 0, false, &progress);
+        };
         for (int ep = 0; ep < cfg.epochs; ++ep) {
             hlrc::Progress progress(kind + " " + std::to_string(ep + 1) + "/" + std::to_string(cfg.epochs),
                                     split - 1, ep == 0);
+            auto start = hlrc::Clock::now();
             double loss = model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true, &progress);
+            seconds += std::chrono::duration<double>(hlrc::Clock::now() - start).count();
             progress.clear();
-            if (!compare)
-                std::cout << "epoch=" << ep + 1 << " loss=" << loss << '\n';
+            if (!compare) {
+                std::ostringstream row;
+                row << "epoch=" << ep + 1 << " loss=" << loss;
+                if (!validation.empty()) row << " val_loss=" << evaluate();
+                std::cout << row.str() << std::endl;
+            }
         }
-        double seconds = std::chrono::duration<double>(hlrc::Clock::now() - start).count();
         size_t params = 0;
         for (auto &v : model.p)
             params += v.w.size();
@@ -1018,9 +1060,7 @@ inline int run(int argc, char **argv) {
                   << " train_Bps="
                   << double(split ? split - 1 : 0) * cfg.epochs / std::max(seconds, 1e-9);
         if (compare) {
-            hlrc::Progress progress(kind + " validation", all.size() - split - 1, false);
-            double loss = model.epoch(all.substr(split), cfg.seq_len, 1, 0, false, &progress);
-            progress.clear();
+            double loss = evaluate();
             std::cout << summary.str() << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
         } else {
             if (cfg.epochs)

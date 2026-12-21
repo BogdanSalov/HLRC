@@ -37,3 +37,20 @@ printf '[common]\nweights=weights.bin\n[training]\ndim=1\n[generate]\nprompt="HE
 printf 'dim=64\n' >> "$tmp/other.cfg"
 if ./hlrc generate --config "$tmp/other.cfg" 2>/dev/null; then exit 1; fi
 if ./hlrc train --config "$tmp/other.cfg" 2>/dev/null; then exit 1; fi
+
+# The held-out suffix must never contribute to an update.
+printf 'abcdefghijklmnop' > "$tmp/prefix"
+printf 'QRST' > "$tmp/valid"
+cat "$tmp/prefix" "$tmp/valid" > "$tmp/whole"
+printf '[common]\ncorpus=whole\nweights=split.bin\nvalidation_split=0.2\n[train]\ndim=5\nseq_len=3\nepochs=2\ngen_len=0\n' > "$tmp/val.cfg"
+./hlrc train --config "$tmp/val.cfg" > "$tmp/metrics"
+test "$(grep -c '^epoch=.* loss=.* val_loss=[0-9]' "$tmp/metrics")" -eq 2
+./hlrc train --config "$tmp/val.cfg" --corpus "$tmp/prefix" --validation-file "$tmp/valid" --weights "$tmp/explicit.bin" > "$tmp/metrics2"
+grep '^epoch=' "$tmp/metrics" > "$tmp/rows"
+grep '^epoch=' "$tmp/metrics2" | cmp - "$tmp/rows"
+cmp "$tmp/split.bin" "$tmp/explicit.bin"
+./hlrc train --config "$tmp/val.cfg" --corpus "$tmp/prefix" --validation-split 0 --weights "$tmp/off.bin" >/dev/null
+cmp "$tmp/split.bin" "$tmp/off.bin"
+printf '[resume]\nepochs=1\nvalidation_file=valid\ncorpus=prefix\n' >> "$tmp/val.cfg"
+./hlrc resume --config "$tmp/val.cfg" | grep '^epoch=1 loss=.* val_loss='
+if ./hlrc train --config "$tmp/val.cfg" --validation-file "$tmp/whole" 2>/dev/null; then exit 1; fi

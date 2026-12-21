@@ -55,7 +55,7 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
             value = value.substr(1, value.size() - 2);
         }
         if (key.empty() || (value.empty() && key != "prompt")) error("empty key or value");
-        if (key == "corpus" || key == "weights")
+        if (key == "corpus" || key == "weights" || key == "validation-file")
             value = (path.parent_path() / value).string();
         if (!command.empty() && key == "mode") error("mode is selected by the command");
         if (!sections[section].emplace(key, value).second) error("duplicate option " + key);
@@ -67,7 +67,7 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
     for (const auto &[key, value] : sections["common"]) {
         if (key == "weights") {
             if (command != "compare") result[key] = value;
-        } else if (key == "corpus") {
+        } else if (key == "corpus" || key == "validation-file" || key == "validation-split") {
             if (command != "generate" && command != "info") result[key] = value;
         } else if (key == "prompt" || key == "gen-len") {
             if (command != "info" && command != "compare") result[key] = value;
@@ -106,7 +106,7 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     Keys allowed;
     if (!compare) allowed.insert("weights");
     if (!info && !compare) allowed.insert({"prompt", "gen-len"});
-    if (train || compare || resume) allowed.insert({"corpus", "epochs"});
+    if (train || compare || resume) allowed.insert({"corpus", "epochs", "validation-file", "validation-split"});
     if (train || compare) {
         allowed.insert({"dim", "seq-len", "anchors", "levels", "min-iters", "max-iters",
                         "tol", "beta", "lr", "batch-size", "threads"});
