@@ -661,7 +661,8 @@ struct Model : Tape {
             back();
         return loss;
     }
-    double epoch(std::string_view data, int len, int batch, float lr, bool train) {
+    double epoch(std::string_view data, int len, int batch, float lr, bool train,
+                 hlrc::Progress *progress = nullptr) {
         if (data.size() < 2 || len < 1 || batch < 1)
             throw std::invalid_argument("epoch dimensions");
         State state(d);
@@ -676,6 +677,10 @@ struct Model : Tape {
             if (train && (++n == size_t(batch) || i + chunk.size() == data.size())) {
                 update(lr / tokens);
                 tokens = n = 0;
+            }
+            if (progress) {
+                size_t done = i + chunk.size() - 1;
+                progress->report(done, loss / done);
             }
         }
         return loss / (data.size() - 1);
@@ -892,7 +897,10 @@ inline int run(int argc, char **argv) {
             model.weights(path, cfg.seq_len, true);
         auto start = hlrc::Clock::now();
         for (int ep = 0; ep < cfg.epochs; ++ep) {
-            double loss = model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true);
+            hlrc::Progress progress(kind + " " + std::to_string(ep + 1) + "/" + std::to_string(cfg.epochs),
+                                    split - 1, ep == 0);
+            double loss = model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true, &progress);
+            progress.clear();
             if (!compare)
                 std::cout << "epoch=" << ep + 1 << " loss=" << loss << '\n';
         }
@@ -900,16 +908,19 @@ inline int run(int argc, char **argv) {
         size_t params = 0;
         for (auto &v : model.p)
             params += v.w.size();
-        std::cout << kind << " params=" << params << " buffer_bytes=" << model.capacity_bytes()
+        std::ostringstream summary;
+        summary << kind << " params=" << params << " buffer_bytes=" << model.capacity_bytes()
                   << " train_Bps="
                   << double(split ? split - 1 : 0) * cfg.epochs / std::max(seconds, 1e-9);
         if (compare) {
-            double loss = model.epoch(all.substr(split), cfg.seq_len, 1, 0, false);
-            std::cout << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
+            hlrc::Progress progress(kind + " validation", all.size() - split - 1, false);
+            double loss = model.epoch(all.substr(split), cfg.seq_len, 1, 0, false, &progress);
+            progress.clear();
+            std::cout << summary.str() << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
         } else {
             if (cfg.epochs)
                 model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + cfg.epochs);
-            std::cout << "\n" << model.generate(cfg.prompt, cfg.seq_len, cfg.gen_len, rng) << "\n";
+            std::cout << summary.str() << "\n" << model.generate(cfg.prompt, cfg.seq_len, cfg.gen_len, rng) << "\n";
         }
     }
     return 0;

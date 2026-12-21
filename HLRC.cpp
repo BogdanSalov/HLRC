@@ -1,3 +1,11 @@
+#include <sstream>
+#include <cstdio>
+#include <utility>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <type_traits>
 #include <climits>
 #include <stdexcept>
@@ -21,6 +29,58 @@
 namespace hlrc {
 
 using Clock = std::chrono::steady_clock;
+
+// Only the coordinating thread writes progress. Keep stdout usable for generated text.
+class Progress {
+    static bool terminal() {
+#ifdef _WIN32
+        return _isatty(_fileno(stderr)) != 0;
+#else
+        return isatty(fileno(stderr)) != 0;
+#endif
+    }
+    bool live = terminal();
+    std::string name;
+    size_t total;
+    size_t width = 0;
+    Clock::time_point start = Clock::now(), last = start;
+
+    void display(std::string line) {
+        if (live) {
+            if (line.size() < width) line.append(width - line.size(), ' ');
+            width = line.size();
+            line.insert(0, 1, '\r');
+        } else {
+            line += '\n';
+        }
+        std::cerr << line;
+    }
+
+public:
+    Progress(std::string label, size_t predictions, bool first = true)
+        : name(std::move(label)), total(predictions) {
+        if (live || first) display(name + "   0%  starting...");
+    }
+    void report(size_t done, double mean_loss) {
+        auto now = Clock::now();
+        if (!done || done >= total || now - last < std::chrono::seconds(live ? 1 : 60)) return;
+        last = now;
+        double rate = done / std::chrono::duration<double>(now - start).count();
+        auto eta = static_cast<uint64_t>(std::ceil((total - done) / rate));
+        std::ostringstream s;
+        s << name << ' ' << std::setw(3) << std::min(99, int(100.0 * done / total))
+          << "%  loss " << std::fixed << std::setprecision(4) << mean_loss
+          << "  " << std::setprecision(1) << rate / 1024 << " KiB/s  ETA "
+          << std::setfill('0') << std::setw(2) << eta / 3600 << ':'
+          << std::setw(2) << (eta / 60) % 60 << ':' << std::setw(2) << eta % 60;
+        display(s.str());
+    }
+    void clear() {
+        if (width) std::cerr << ("\r" + std::string(width, ' ') + "\r");
+        width = 0;
+    }
+    ~Progress() { clear(); }
+};
 
 template <typename Fn>
 double bench_ms(int warmup, int iters, Fn&& fn) {
@@ -848,7 +908,7 @@ inline double train_epoch_parallel(TextBlockLM& lm,
                                    float lr,
                                    std::mt19937& rng,
                                    int batch_size = 64,
-                                   int num_threads = 0);
+                                   int num_threads = 0, Progress* progress = nullptr);
 
 inline void train_from_corpus_file(const TrainCliConfig& cfg, std::mt19937& rng) {
     namespace fs = std::filesystem;
@@ -879,14 +939,25 @@ inline void train_from_corpus_file(const TrainCliConfig& cfg, std::mt19937& rng)
     }
 
     float init_loss = 0.0f;
-    for (auto* blk : blocks) init_loss += lm.step_block(blk, 0.0f, false);
+    {
+        Progress progress("legacy initial", blocks.size() * (T - 1));
+        size_t done = 0;
+        for (auto* blk : blocks) {
+            init_loss += lm.step_block(blk, 0.0f, false);
+            ++done;
+            progress.report(done * (T - 1), init_loss / done);
+        }
+    }
     init_loss /= static_cast<float>(blocks.size());
 
     std::cout << "Initial loss=" << init_loss << "\n";
     float last_loss = init_loss;
     for (int ep = 0; ep < cfg.epochs; ++ep) {
         const auto t0 = Clock::now();
-        last_loss = static_cast<float>(train_epoch_parallel(lm, blocks, cfg.lr, rng, cfg.batch_size));
+        Progress progress("legacy " + std::to_string(ep + 1) + "/" + std::to_string(cfg.epochs),
+                          blocks.size() * (T - 1), ep == 0);
+        last_loss = static_cast<float>(train_epoch_parallel(lm, blocks, cfg.lr, rng, cfg.batch_size, 0, &progress));
+        progress.clear();
         const auto t1 = Clock::now();
 
         if (ep == 0 || (ep + 1) % 5 == 0 || ep + 1 == cfg.epochs) {
@@ -911,7 +982,7 @@ inline double train_epoch_parallel(TextBlockLM& lm,
                                    float lr,
                                    std::mt19937& rng,
                                    int batch_size,
-                                   int num_threads) {
+                                   int num_threads, Progress* progress) {
     if (blocks.empty()) return 0.0;
     if (num_threads <= 0) {
         num_threads = static_cast<int>(std::thread::hardware_concurrency());
@@ -957,6 +1028,7 @@ inline double train_epoch_parallel(TextBlockLM& lm,
             lm.emb[k] -= std::clamp(sum.emb[k] * scale, -5.f, 5.f);
             lm.proj[k] -= std::clamp(sum.proj[k] * scale, -5.f, 5.f);
         }
+        if (progress) progress->report((start + count) * (lm.seq_len - 1), loss / (start + count));
     }
     return loss / order.size();
 }
@@ -1049,7 +1121,6 @@ void benchmarks() {
 
 }
 
-#include <sstream>
 #include "modern.hpp"
 
 int main(int argc, char* argv[]) try {
