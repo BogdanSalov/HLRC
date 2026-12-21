@@ -50,7 +50,8 @@ grep '^epoch=' "$tmp/metrics" > "$tmp/rows"
 grep '^epoch=' "$tmp/metrics2" | cmp - "$tmp/rows"
 cmp "$tmp/split.bin" "$tmp/explicit.bin"
 ./hlrc train --config "$tmp/val.cfg" --corpus "$tmp/prefix" --validation-split 0 --weights "$tmp/off.bin" >/dev/null
-cmp "$tmp/split.bin" "$tmp/off.bin"
+tail -c +137 "$tmp/split.bin" > "$tmp/payload"
+tail -c +137 "$tmp/off.bin" | cmp - "$tmp/payload"
 printf '[resume]\nepochs=1\nvalidation_file=valid\ncorpus=prefix\n' >> "$tmp/val.cfg"
 ./hlrc resume --config "$tmp/val.cfg" | grep '^epoch=1 loss=.* val_loss='
 if ./hlrc train --config "$tmp/val.cfg" --validation-file "$tmp/whole" 2>/dev/null; then exit 1; fi

@@ -107,6 +107,8 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     if (!compare) allowed.insert("weights");
     if (!info && !compare) allowed.insert({"prompt", "gen-len"});
     if (train || compare || resume) allowed.insert({"corpus", "epochs", "validation-file", "validation-split"});
+    if (train || resume)
+        allowed.insert({"lr-scheduler", "lr-patience", "lr-factor", "lr-min-delta", "min-lr"});
     if (train || compare) {
         allowed.insert({"dim", "seq-len", "anchors", "levels", "min-iters", "max-iters",
                         "tol", "beta", "lr", "batch-size", "threads"});

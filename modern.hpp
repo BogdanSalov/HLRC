@@ -114,13 +114,52 @@ struct Config {
     bool half = false, parallel = true, carry = true, multi = true, static_keys = false, log = true;
     std::string kind = "hlrc";
 };
+struct Plateau {
+    bool enabled = true;
+    int patience = 3, stale = 0;
+    float factor = .5f, delta = .001f, floor = .0001f;
+    double best = -1;
+    uint64_t dataset = 0;
+
+    void validate() const {
+        if (patience < 1 || stale < 0 || stale >= patience || !(factor > 0 && factor < 1) ||
+            !std::isfinite(delta) || delta < 0 || !std::isfinite(floor) || floor < 0 ||
+            !std::isfinite(best) || (best < 0 && (best != -1 || stale)))
+            throw std::invalid_argument("invalid plateau parameters or state");
+    }
+    void reset() {
+        stale = 0;
+        best = -1;
+    }
+    void bind(std::string_view validation) {
+        // Detect changed validation bytes even when the file name stays the same.
+        uint64_t id = 14695981039346656037ULL;
+        for (unsigned char ch : validation)
+            id = (id ^ ch) * 1099511628211ULL;
+        if (dataset != id) reset();
+        dataset = id;
+    }
+    float next(double loss, float lr) {
+        if (!enabled) return lr;
+        if (best < 0 || loss < best - delta) {
+            best = loss;
+            stale = 0;
+        } else if (++stale >= patience) {
+            stale = 0;
+            return std::min(lr, std::max(floor, lr * factor));
+        }
+        return lr;
+    }
+};
+
 // Native-endian FP32, as in HLRC2. Reject incompatible hosts before allocating weights.
 struct ModelHeader {
     Config config;
     int length = 64, batch = 64;
     float lr = .05f;
     uint64_t epochs = 0;
-    int version = 3;
+    Plateau schedule{};
+    int version = 4;
 
     uint32_t count() const {
         uint32_t d = config.d;
@@ -129,6 +168,7 @@ struct ModelHeader {
     }
     void validate() const {
         const auto &a = config;
+        schedule.validate();
         if ((a.kind != "hlrc" && a.kind != "rnn" && a.kind != "gru" && a.kind != "transformer") ||
             a.d < 1 || a.d > 2048 || length < 2 || length > 1048576 || batch < 1 || !std::isfinite(lr) ||
             lr < 0 || !std::isfinite(a.tol) || a.tol < 0 || !(a.beta >= 0 && a.beta <= 1) ||
@@ -141,8 +181,9 @@ struct ModelHeader {
         validate();
         auto word = [&](uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         auto real = [&](float v) { out.write(reinterpret_cast<const char *>(&v), 4); };
-        out.write("HLRCBIN3", 8);
-        word(96);
+        static_assert(sizeof(double)==8 && std::numeric_limits<double>::is_iec559);
+        out.write("HLRCBIN4", 8);
+        word(136);
         word(0x01020304);
         word(256);
         word(32);
@@ -165,6 +206,15 @@ struct ModelHeader {
         real(lr);
         word(uint32_t(epochs));
         word(uint32_t(epochs >> 32));
+        word(schedule.enabled);
+        word(schedule.patience);
+        word(schedule.stale);
+        real(schedule.factor);
+        real(schedule.delta);
+        real(schedule.floor);
+        out.write(reinterpret_cast<const char *>(&schedule.best), 8);
+        word(uint32_t(schedule.dataset));
+        word(uint32_t(schedule.dataset >> 32));
     }
     static ModelHeader read(std::istream &in) {
         static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
@@ -192,8 +242,10 @@ struct ModelHeader {
         char magic[8];
         if (!in.read(magic, 8))
             fail();
-        if (std::string_view(magic, 8) == "HLRCBIN3") {
-            if (word() != 96 || word() != 0x01020304 || word() != 256 || word() != 32)
+        bool v4 = std::string_view(magic, 8) == "HLRCBIN4";
+        if (v4 || std::string_view(magic, 8) == "HLRCBIN3") {
+            h.version = v4 ? 4 : 3;
+            if (word() != (v4 ? 136u : 96u) || word() != 0x01020304 || word() != 256 || word() != 32)
                 fail();
             uint32_t n = word();
             char kind[12];
@@ -222,6 +274,20 @@ struct ModelHeader {
             h.lr = real();
             h.epochs = word();
             h.epochs |= uint64_t(word()) << 32;
+            if (v4) {
+                auto &s = h.schedule;
+                auto enabled = word();
+                if (enabled > 1) fail();
+                s.enabled = enabled;
+                s.patience = integer();
+                s.stale = integer();
+                s.factor = real();
+                s.delta = real();
+                s.floor = real();
+                if (!in.read(reinterpret_cast<char *>(&s.best), 8)) fail();
+                s.dataset = word();
+                s.dataset |= uint64_t(word()) << 32;
+            }
             if (n != h.count())
                 fail();
         } else if (std::string_view(magic, 6) == "HLRC2 ") {
@@ -261,9 +327,16 @@ struct ModelHeader {
                   << " max_iters=" << a.hi << " tol=" << a.tol << " beta=" << a.beta
                   << " multi=" << a.multi << " static=" << a.static_keys << " carry=" << a.carry
                   << " half=" << a.half << " log=" << a.log;
-        if (version == 3)
+        if (version >= 3)
             std::cout << " parallel=" << a.parallel << " threads=" << a.threads
                       << " batch_size=" << batch << " lr=" << lr << " trained_epochs=" << epochs;
+        if (version >= 4) {
+            std::cout << " lr_scheduler=" << (schedule.enabled ? "plateau" : "off")
+                      << " lr_patience=" << schedule.patience << " lr_factor=" << schedule.factor
+                      << " lr_min_delta=" << schedule.delta << " min_lr=" << schedule.floor
+                      << " stale=" << schedule.stale;
+            if (schedule.best >= 0) std::cout << " best_val_loss=" << schedule.best;
+        }
         std::cout << '\n';
     }
 };
@@ -815,7 +888,7 @@ struct Model : Tape {
         return prompt;
     }
     void weights(const std::string &path, int len, bool load, int batch = 64, float lr = .05f,
-                 uint64_t epochs = 0) {
+                 uint64_t epochs = 0, Plateau schedule = {}) {
         if (load) {
             std::ifstream f(path, std::ios::binary);
             auto h = ModelHeader::read(f);
@@ -838,7 +911,7 @@ struct Model : Tape {
         } else {
             std::ofstream f(path, std::ios::binary);
             f.exceptions(std::ios::badbit | std::ios::failbit);
-            ModelHeader{c, len, batch, lr, epochs}.write(f);
+            ModelHeader{c, len, batch, lr, epochs, schedule}.write(f);
             for (auto &v : p)
                 f.write(reinterpret_cast<char *>(v.w.data()), v.w.size() * sizeof(float));
             f.close();
@@ -856,6 +929,7 @@ struct Model : Tape {
 
 inline int run(int argc, char **argv) {
     Config c;
+    Plateau schedule;
     std::string validation_path;
     double validation_split = 0.10;
     bool compare = false, explicit_path = false, info = false;
@@ -879,7 +953,16 @@ inline int run(int argc, char **argv) {
                 throw std::invalid_argument(k);
         };
         options.insert(k);
-        if (k == "--validation-file") {
+        if (k == "--lr-scheduler") {
+            auto mode = value();
+            if (mode != "plateau" && mode != "off")
+                throw std::invalid_argument("lr-scheduler must be plateau or off");
+            schedule.enabled = mode == "plateau";
+        } else if (k == "--lr-patience") numeric(schedule.patience);
+        else if (k == "--lr-factor") numeric(schedule.factor);
+        else if (k == "--lr-min-delta") numeric(schedule.delta);
+        else if (k == "--min-lr") numeric(schedule.floor);
+        else if (k == "--validation-file") {
             validation_path = value();
             if (validation_path.empty()) throw std::invalid_argument("empty validation path");
         } else if (k == "--validation-split") {
@@ -976,6 +1059,16 @@ inline int run(int argc, char **argv) {
             cfg.lr = h.lr;
         if (cfg.corpus_path.empty() && !options.count("--epochs"))
             cfg.epochs = 0;
+        const auto &old = h.schedule;
+        if (!options.count("--lr-scheduler")) schedule.enabled = old.enabled;
+        if (!options.count("--lr-patience")) schedule.patience = old.patience;
+        if (!options.count("--lr-factor")) schedule.factor = old.factor;
+        if (!options.count("--lr-min-delta")) schedule.delta = old.delta;
+        if (!options.count("--min-lr")) schedule.floor = old.floor;
+        if (schedule.enabled == old.enabled && schedule.patience == old.patience &&
+            schedule.delta == old.delta && schedule.factor == old.factor &&
+            schedule.floor == old.floor && cfg.lr == h.lr)
+            schedule = old;
         previous = h.epochs;
         if (previous > UINT64_MAX - uint64_t(cfg.epochs))
             throw std::invalid_argument("epoch overflow");
@@ -983,6 +1076,7 @@ inline int run(int argc, char **argv) {
         cfg.dim = c.d;
         cfg.seq_len = h.length;
     }
+    schedule.validate();
     bool inference = cfg.load_weights && !cfg.epochs;
     if (!c.log && c.half)
         throw std::invalid_argument("--half requires log arithmetic");
@@ -1018,6 +1112,11 @@ inline int run(int argc, char **argv) {
             std::cerr << "Validation uses the corpus tail. If previously trained on it, "
                          "use --validation-file with unseen text.\n";
     }
+    if (!compare && !inference && schedule.enabled) {
+        schedule.bind(validation);
+        if (validation.empty())
+            std::cerr << "No validation data: LR stays fixed.\n";
+    }
     if (compare && validation.empty())
         throw std::invalid_argument("compare requires validation data");
     for (auto kind : kinds) {
@@ -1048,7 +1147,15 @@ inline int run(int argc, char **argv) {
             if (!compare) {
                 std::ostringstream row;
                 row << "epoch=" << ep + 1 << " loss=" << loss;
-                if (!validation.empty()) row << " val_loss=" << evaluate();
+                float next_lr = cfg.lr;
+                if (!validation.empty()) {
+                    double val_loss = evaluate();
+                    row << " val_loss=" << val_loss;
+                    next_lr = schedule.next(val_loss, cfg.lr);
+                }
+                row << " lr=" << cfg.lr;
+                if (next_lr != cfg.lr) row << " next_lr=" << next_lr;
+                cfg.lr = next_lr;
                 std::cout << row.str() << std::endl;
             }
         }
@@ -1064,7 +1171,7 @@ inline int run(int argc, char **argv) {
             std::cout << summary.str() << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
         } else {
             if (cfg.epochs)
-                model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + cfg.epochs);
+                model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + cfg.epochs, schedule);
             std::cout << summary.str() << "\n" << model.generate(cfg.prompt, cfg.seq_len, cfg.gen_len, rng) << "\n";
         }
     }
