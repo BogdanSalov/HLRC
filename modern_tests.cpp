@@ -127,7 +127,47 @@ void check_upgrade() {
         assert(m.last_lr == .5f && m.clipped == 1 && std::abs(m.p[0].w[0] - start) <= .00501f);
     }
 }
+// Packed payloads, including a partial block and reserved codes.
+void check_quantization() {
+    V original(135);
+    for (int i = 64; i < 135; ++i)
+        original[i] = (i % 2 ? -1 : 1) * (i - 63) * .01f;
+    for (int bits : {2, 3, 4, 6, 8, 16}) {
+        V simulated(original.size()), restored(original.size());
+        std::stringstream file;
+        quant::encode(original, bits, &file, &simulated);
+        assert(file.str().size() == quant::bytes(original.size(), bits));
+        quant::read(file, restored, bits);
+        assert(restored == simulated);
+        int limit = (1 << (bits - 1)) - 1;
+        for (size_t i = 0; i < original.size(); ++i)
+            assert(std::abs(original[i] - restored[i]) <= .71f / (2 * limit) + 1e-6);
+        std::stringstream again;
+        quant::encode(restored, bits, &again, nullptr);
+        assert(again.str() == file.str());
+    }
+    std::stringstream file;
+    quant::encode(V{7.f, -7.f, 0.f}, 4, &file, nullptr);
+    std::string data = file.str();
+    assert(data.size() == 6 && uint8_t(data[4]) == 0x97 && data[5] == 0);
+    auto reject = [](std::string bytes) {
+        V out(3);
+        std::stringstream in(bytes);
+        try {
+            quant::read(in, out, 4);
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        assert(false);
+    };
+    reject(data.substr(0, 5));
+    data[5] = 16;
+    reject(data);
+    data[5] = 8;
+    reject(data);
+}
 int main() {
+    check_quantization();
     check_upgrade();
     // BF16 ties round to the even significand, also for negative values.
     assert(round_operand(1.f + 1.f / 256, Math::BF16) == 1.f);

@@ -1,4 +1,5 @@
 #pragma once
+#include "quantization.hpp"
 #include "training.hpp"
 #include <cstring>
 #include <deque>
@@ -235,6 +236,7 @@ struct Config {
     float tol = 1e-4f, beta = .5f;
     bool parallel = true, carry = true, multi = true, static_keys = false;
     Math math = Math::Log;
+    int weight_bits = 32;
     bool logarithmic() const { return math == Math::Log || math == Math::Log16; }
     bool reduced() const { return math == Math::FP16 || math == Math::BF16; }
     std::string kind = "hlrc";
@@ -300,6 +302,18 @@ struct ModelHeader {
     Optimizer opt{};
     Training training{};
     int version = 4;
+    bool compact = false;
+    size_t payload_size() const {
+        size_t d = config.d;
+        auto size = [&](size_t n) { return quant::bytes(n, config.weight_bits); };
+        size_t result = 2 * size(256 * d) +
+                        (config.kind == "gru" || config.kind == "transformer" ? 6 : 2) * size(d * d);
+        if (config.kind == "hlrc")
+            result += (1 + config.learn_decay) * size(d);
+        if (!compact)
+            result += size_t(count()) * 4 * opt.buffers();
+        return result;
+    }
 
     uint32_t count() const {
         uint32_t d = config.d;
@@ -308,6 +322,8 @@ struct ModelHeader {
     }
     void validate() const {
         const auto &a = config;
+        if (!quant::valid(a.weight_bits) || (compact && opt.step))
+            throw std::runtime_error("invalid weight format");
         training.validate();
         config.check_memory();
         schedule.validate();
@@ -325,13 +341,14 @@ struct ModelHeader {
         auto word = [&](uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         auto real = [&](float v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
-        bool v6 = config.upgraded() || training.active();
+        bool v7 = compact || config.weight_bits != 32;
+        bool v6 = v7 || config.upgraded() || training.active();
         bool extended = v6 || opt.method != Optimizer::SGD || opt.tight;
-        out.write(v6 ? "HLRCBIN6" : extended ? "HLRCBIN5" : "HLRCBIN4", 8);
-        word(v6 ? 208 : extended ? 156 : 136);
+        out.write(v7 ? "HLRCBIN7" : v6 ? "HLRCBIN6" : extended ? "HLRCBIN5" : "HLRCBIN4", 8);
+        word(v7 ? 212 : v6 ? 208 : extended ? 156 : 136);
         word(0x01020304);
         word(256);
-        word(32);
+        word(config.weight_bits);
         word(count());
         char kind[12] = {};
         std::copy(config.kind.begin(), config.kind.end(), kind);
@@ -380,6 +397,8 @@ struct ModelHeader {
                 out.write(reinterpret_cast<const char *>(&training.best), 8);
                 word(uint32_t(training.dataset));
                 word(uint32_t(training.dataset >> 32));
+                if (v7)
+                    word(compact);
             }
         }
     }
@@ -409,16 +428,21 @@ struct ModelHeader {
         char magic[8];
         if (!in.read(magic, 8))
             fail();
-        bool v6 = std::string_view(magic, 8) == "HLRCBIN6";
+        bool v7 = std::string_view(magic, 8) == "HLRCBIN7";
+        bool v6 = v7 || std::string_view(magic, 8) == "HLRCBIN6";
         bool v5 = v6 || std::string_view(magic, 8) == "HLRCBIN5";
         bool v4 = v5 || std::string_view(magic, 8) == "HLRCBIN4";
         if (v4 || std::string_view(magic, 8) == "HLRCBIN3") {
-            h.version = v6 ? 6 : v5 ? 5 : v4 ? 4 : 3;
-            if (word() != (v6   ? 208u
+            h.version = v7 ? 7 : v6 ? 6 : v5 ? 5 : v4 ? 4 : 3;
+            if (word() != (v7   ? 212u
+                           : v6 ? 208u
                            : v5 ? 156u
                            : v4 ? 136u
                                 : 96u) ||
-                word() != 0x01020304 || word() != 256 || word() != 32)
+                word() != 0x01020304 || word() != 256)
+                fail();
+            a.weight_bits = integer();
+            if (!v7 && a.weight_bits != 32)
                 fail();
             uint32_t n = word();
             char kind[12];
@@ -497,6 +521,12 @@ struct ModelHeader {
                 t.dataset = word();
                 t.dataset |= uint64_t(word()) << 32;
             }
+            if (v7) {
+                auto flag = word();
+                if (flag > 1)
+                    fail();
+                h.compact = flag;
+            }
             if (n != h.count())
                 fail();
         } else if (std::string_view(magic, 6) == "HLRC2 ") {
@@ -522,7 +552,7 @@ struct ModelHeader {
         h.validate();
         auto start = in.tellg();
         in.seekg(0, std::ios::end);
-        if (!in || in.tellg() - start != std::streamoff(h.count()) * 4 * (1 + h.opt.buffers()))
+        if (!in || in.tellg() - start != std::streamoff(h.payload_size()))
             throw std::runtime_error("incorrect weights size");
         in.seekg(start);
         return h;
@@ -530,10 +560,11 @@ struct ModelHeader {
     void show() const {
         const auto &a = config;
         std::cout << "version=" << version << " model=" << a.kind << " dim=" << a.d
-                  << " seq_len=" << length << " vocab=256 fp32 params=" << count()
-                  << " anchors=" << a.anchors << " levels=" << a.levels << " min_iters=" << a.lo
-                  << " max_iters=" << a.hi << " tol=" << a.tol << " beta=" << a.beta
-                  << " multi=" << a.multi << " static=" << a.static_keys << " carry=" << a.carry
+                  << " seq_len=" << length << " vocab=256 weight_type=" << quant::name(a.weight_bits)
+                  << " compact=" << compact << " params=" << count() << " anchors=" << a.anchors
+                  << " levels=" << a.levels << " min_iters=" << a.lo << " max_iters=" << a.hi
+                  << " tol=" << a.tol << " beta=" << a.beta << " multi=" << a.multi
+                  << " static=" << a.static_keys << " carry=" << a.carry
                   << " half=" << (a.math == Math::Log16) << " log=" << a.logarithmic()
                   << " math=" << math_name(a.kind == "hlrc" ? a.math : Math::FP32);
         if (version >= 6)
@@ -571,6 +602,8 @@ struct Param {
     void refresh(const Config &c) {
         std::fill(g.begin(), g.end(), 0);
         cache = w;
+        if (c.weight_bits != 32)
+            quant::encode(w, c.weight_bits, nullptr, &cache);
         if (c.reduced() && c.kind == "hlrc") {
             for (float &z : cache)
                 z = round_operand(z, c.math);
@@ -580,14 +613,14 @@ struct Param {
             return;
 #ifdef __FLT16_MANT_DIG__
         if (c.math == Math::Log16) {
-            cache = decode<_Float16>(w);
+            cache = decode<_Float16>(cache);
             return;
         }
 #else
         if (c.math == Math::Log16)
             throw std::runtime_error("FP16 unsupported");
 #endif
-        cache = decode<float>(w);
+        cache = decode<float>(cache);
     }
 };
 
@@ -796,7 +829,7 @@ struct Model : Tape {
     void refresh_decay() {
         if (c.kind == "hlrc" && c.learn_decay)
             for (int j = 0; j < d; ++j)
-                decay[j] = 1.f / (1.f + std::exp(-p[5].w[j]));
+                decay[j] = 1.f / (1.f + std::exp(-(c.weight_bits == 32 ? p[5].w[j] : p[5].cache[j])));
     }
     Optimizer opt;
     Sampling sampling;
@@ -936,9 +969,9 @@ struct Model : Tape {
                 for (float &w : p[2].w)
                     w *= .98f / bound;
         }
-        refresh_decay();
         for (auto &v : p)
             v.refresh(c);
+        refresh_decay();
     }
     IDs recurrence(const IDs &inputs, const V &initial) {
         std::vector<V> data;
@@ -1410,7 +1443,7 @@ struct Model : Tape {
         return prompt;
     }
     void weights(const std::string &path, int len, bool load, int batch = 64, float lr = .05f,
-                 uint64_t epochs = 0, Plateau schedule = {}) {
+                 uint64_t epochs = 0, Plateau schedule = {}, bool compact = false) {
         if (load) {
             std::ifstream f(path, std::ios::binary);
             auto h = ModelHeader::read(f);
@@ -1424,6 +1457,10 @@ struct Model : Tape {
                 throw std::runtime_error("incompatible weights/config");
             auto tmp = p;
             for (auto &v : tmp) {
+                if (a.weight_bits != 32) {
+                    quant::read(f, v.w, a.weight_bits);
+                    continue;
+                }
                 if (!f.read(reinterpret_cast<char *>(v.w.data()), v.w.size() * sizeof(float)) ||
                     !std::all_of(v.w.begin(), v.w.end(), [](float z) { return std::isfinite(z); }))
                     throw std::runtime_error("corrupt weights");
@@ -1431,7 +1468,7 @@ struct Model : Tape {
             for (auto &v : tmp) {
                 v.first.clear();
                 v.second.clear();
-                for (int i = 0; i < h.opt.buffers(); ++i) {
+                for (int i = 0; !h.compact && i < h.opt.buffers(); ++i) {
                     auto &buf = i ? v.second : v.first;
                     buf.resize(v.w.size());
                     if (!f.read(reinterpret_cast<char *>(buf.data()), buf.size() * sizeof(float)) ||
@@ -1447,17 +1484,24 @@ struct Model : Tape {
             p.swap(tmp);
             opt = h.opt;
             training = h.training;
-            refresh_decay();
             for (auto &v : p)
                 v.refresh(c);
+            refresh_decay();
         } else {
             std::ofstream f(path, std::ios::binary);
             f.exceptions(std::ios::badbit | std::ios::failbit);
-            ModelHeader{c, len, batch, lr, epochs, schedule, opt, training}.write(f);
+            ModelHeader header{c, len, batch, lr, epochs, schedule, opt, training};
+            header.compact = compact;
+            if (compact)
+                header.opt.step = 0;
+            header.write(f);
             for (auto &v : p)
-                f.write(reinterpret_cast<char *>(v.w.data()), v.w.size() * sizeof(float));
+                if (c.weight_bits != 32)
+                    quant::encode(v.w, c.weight_bits, &f, nullptr);
+                else
+                    f.write(reinterpret_cast<char *>(v.w.data()), v.w.size() * sizeof(float));
             for (auto &v : p)
-                for (int i = 0; i < opt.buffers(); ++i) {
+                for (int i = 0; !compact && i < opt.buffers(); ++i) {
                     auto &buf = i ? v.second : v.first;
                     buf.resize(v.w.size());
                     f.write(reinterpret_cast<const char *>(buf.data()), buf.size() * sizeof(float));
@@ -1481,6 +1525,7 @@ inline int run(int argc, char **argv) {
     Plateau schedule;
     Sampling sampling;
     Optimizer opt;
+    std::string output;
     bool diagnostics = false, ablate = false, eval_only = false;
     std::string best_path;
     Training training;
@@ -1591,6 +1636,10 @@ inline int run(int argc, char **argv) {
             compare = true;
         else if (k == "--model")
             c.kind = value();
+        else if (k == "--weight-type")
+            c.weight_bits = quant::parse(value());
+        else if (k == "--output")
+            output = value();
         else if (k == "--math")
             c.math = parse_math(value());
         else if (k == "--half")
@@ -1634,7 +1683,11 @@ inline int run(int argc, char **argv) {
     if (options.count("--math") + options.count("--half") + options.count("--no-log") > 1)
         throw std::invalid_argument("choose only one of --math, --half, --no-log");
     const Math requested = c.math;
+    const int target_bits = c.weight_bits;
     auto cfg = hlrc::parse_cli(args.size(), args.data(), true);
+    if (options.count("--output") && (output.empty() || !cfg.load_weights || info || eval_only ||
+                                      options.count("--epochs") || !options.count("--weight-type")))
+        throw std::invalid_argument("use quantize with --output and --weight-type");
     sampling.validate();
     opt.validate();
     auto initial_lr = [](int method) {
@@ -1731,6 +1784,12 @@ inline int run(int argc, char **argv) {
         if (previous > UINT64_MAX - uint64_t(cfg.epochs))
             throw std::invalid_argument("epoch overflow");
         c = saved;
+        if (options.count("--weight-type") && target_bits != saved.weight_bits) {
+            c.weight_bits = target_bits;
+            std::cout << "active_weight_type=" << quant::name(target_bits) << std::endl;
+        }
+        if (h.compact && cfg.epochs && !eval_only)
+            std::cerr << "Compact weights: optimizer moments restart from zero.\n";
         // All modes share FP32 master weights. Select before building the working cache.
         if (options.count("--math") && c.math != requested) {
             c.math = requested;
@@ -1843,6 +1902,14 @@ inline int run(int argc, char **argv) {
         model.opt.tight = opt.tight;
         model.opt.decay = opt.decay;
         model.training = training;
+        if (!output.empty()) {
+            if (std::filesystem::exists(std::filesystem::symlink_status(output)))
+                throw std::invalid_argument("output already exists, choose a new path");
+            model.weights(output, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous, schedule, true);
+            std::cout << "exported=" << output << " weight_type=" << quant::name(c.weight_bits)
+                      << " bytes=" << std::filesystem::file_size(output) << '\n';
+            return 0;
+        }
         std::filesystem::path best = best_path;
         if (save_best) {
             namespace fs = std::filesystem;
@@ -1913,6 +1980,7 @@ inline int run(int argc, char **argv) {
             params += v.w.size();
         std::ostringstream summary;
         summary << kind << " params=" << params << " buffer_bytes=" << model.capacity_bytes()
+                << " weight_type=" << quant::name(c.weight_bits)
                 << " math=" << math_name(kind == "hlrc" ? model.c.math : Math::FP32)
                 << " train_Bps=" << double(split ? split - 1 : 0) * completed / std::max(seconds, 1e-9);
         if (compare) {

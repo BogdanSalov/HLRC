@@ -19,7 +19,7 @@ inline std::string trim(const std::string &s) {
     return s.substr(start, s.find_last_not_of(" \t\r") - start + 1);
 }
 
-inline const Keys commands{"train", "resume", "generate", "info", "compare", "evaluate"};
+inline const Keys commands{"train", "resume", "generate", "info", "compare", "evaluate", "quantize"};
 
 inline Options read(const std::filesystem::path &path, const std::string &command) {
     std::ifstream file(path);
@@ -42,7 +42,8 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
             continue;
         if (line.front() == '[') {
             if (command.empty())
-                error("specify train, resume, generate, evaluate, info or compare before --config");
+                error("specify train, resume, generate, evaluate, info, compare or quantize before "
+                      "--config");
             if (line.back() != ']')
                 error("invalid section");
             section = trim(line.substr(1, line.size() - 2));
@@ -67,7 +68,8 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
         }
         if (key.empty() || (value.empty() && key != "prompt"))
             error("empty key or value");
-        if (key == "corpus" || key == "weights" || key == "best-weights" || key == "validation-file")
+        if (key == "corpus" || key == "weights" || key == "best-weights" || key == "output" ||
+            key == "validation-file")
             value = (path.parent_path() / value).string();
         if (!command.empty() && key == "mode")
             error("mode is selected by the command");
@@ -86,10 +88,11 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
             if (command != "compare")
                 result[key] = value;
         } else if (key == "corpus" || key == "validation-file" || key == "validation-split") {
-            if (command != "generate" && command != "info")
+            if (command != "quantize" && command != "generate" && command != "info")
                 result[key] = value;
         } else if (key == "prompt" || key == "gen-len") {
-            if (command != "info" && command != "compare" && command != "evaluate")
+            if (command != "quantize" && command != "info" && command != "compare" &&
+                command != "evaluate")
                 result[key] = value;
         } else
             throw std::invalid_argument("invalid [common] key " + key);
@@ -122,23 +125,27 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     const auto mode = opts["mode"];
     opts.erase("mode");
     const bool train = mode == "train", resume = mode == "resume", compare = mode == "compare";
-    const bool eval = mode == "evaluate";
+    const bool eval = mode == "evaluate", quantize = mode == "quantize";
     const bool generate = mode == "generate", info = mode == "info";
-    if (!train && !resume && !generate && !compare && !info && !eval)
+    if (!train && !resume && !generate && !compare && !info && !eval && !quantize)
         throw std::invalid_argument(
-            "expected mode = train, resume, generate, evaluate, info or compare");
+            "expected mode = train, resume, generate, evaluate, info, compare or quantize");
 
     const Keys flags{"diagnostics", "ablate",       "half",           "no-log",    "serial",
                      "reset",       "single-scale", "static",         "symmetric", "overlap",
                      "learn-decay", "save-best",    "early-stopping", "no-cache",  "ngrams"};
     Keys allowed;
     if (!info)
+        allowed.insert("weight-type");
+    if (quantize)
+        allowed.insert("output");
+    if (!info && !quantize)
         allowed.insert("math");
     if (!compare)
         allowed.insert("weights");
     if (eval)
         allowed.insert({"corpus", "validation-file", "validation-split", "ablate"});
-    if (!info && !compare && !eval)
+    if (!info && !compare && !eval && !quantize)
         allowed.insert({"prompt", "gen-len", "temperature", "top-k", "top-p", "seed"});
     if (train || compare || resume)
         allowed.insert({"corpus", "epochs", "validation-file", "validation-split"});
@@ -219,7 +226,16 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     std::vector<std::string> args{argv[0]};
     if (eval)
         args.push_back("--evaluate");
-    if (resume || generate || eval)
+    if (quantize) {
+        require("weight-type");
+        if (!opts.count("output")) {
+            auto source = std::filesystem::path(opts["weights"]);
+            opts["output"] =
+                (source.parent_path() / (source.stem().string() + "_" + opts["weight-type"] + ".bin"))
+                    .string();
+        }
+    }
+    if (resume || generate || eval || quantize)
         args.push_back("--load-weights");
     if (compare)
         args.push_back("--compare");
