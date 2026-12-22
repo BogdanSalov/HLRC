@@ -117,7 +117,8 @@ void check_upgrade() {
             State tmp(c.d);
             return m.block(sample, tmp, false);
         };
-        double numeric = (loss(.005f) - loss(-.005f)) / .01;
+        // Selective decay curves the loss along the logits, so keep the step small.
+        double numeric = (loss(.0005f) - loss(-.0005f)) / .001;
         assert(std::abs(dec.g[j]) > 1e-6 && std::abs(dec.g[j] - numeric) < .00025);
         m.training.warmup = 2;
         m.training.clip = .01f;
@@ -258,6 +259,8 @@ int main() {
     // A novel byte well inside a stream must be retained across block boundaries.
     Config keyCfg = cfg;
     keyCfg.anchors = 2;
+    // Keys are the raw byte vectors only without the convolution.
+    keyCfg.conv = 0;
     Model keyModel(keyCfg, rng);
     auto &emb = keyModel.p[0];
     std::fill(emb.w.begin(), emb.w.end(), 0.f);

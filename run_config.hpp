@@ -132,8 +132,9 @@ inline std::vector<std::string> expand(int argc, char **argv) {
         allowed.insert({"seeds", "suite", "gen-len", "diagnostics", "lr-scheduler", "lr-patience",
                         "lr-factor", "lr-min-delta", "min-lr"});
     if (!info && !quantize) {
-        auto &n = modern::research::names;
-        allowed.insert(n.begin(), n.begin() + 7);
+        for (auto name : modern::research::names)
+            if (modern::research::switch_index(name) >= 0)
+                allowed.insert(name);
         for (auto name : modern::research::settings)
             allowed.insert(name);
     }
@@ -162,6 +163,7 @@ inline std::vector<std::string> expand(int argc, char **argv) {
                         "lr", "batch-size", "threads"});
         allowed.insert({"serial", "reset", "single-scale", "static", "symmetric", "overlap",
                         "learn-decay", "anchor-tau", "context-gain", "fast-channels"});
+        allowed.insert({"conv-width", "state-norm", "selective-decay", "max-tau", "init-seed"});
         if (compare && !experiment) {
             allowed.erase("diagnostics");
             allowed.erase("ablate");
@@ -191,8 +193,7 @@ inline std::vector<std::string> expand(int argc, char **argv) {
         if (arg.compare(0, 2, "--") || !allowed.count(arg.substr(2)))
             throw std::invalid_argument("invalid override for " + mode + ": " + arg);
         auto key = arg.substr(2);
-        if (std::find(modern::research::names.begin(), modern::research::names.begin() + 7, key) !=
-                modern::research::names.begin() + 7 &&
+        if (modern::research::switch_index(key) >= 0 &&
             (i + 1 == argc || std::string(argv[i + 1]).find("--") == 0)) {
             opts[key] = "true";
             continue;

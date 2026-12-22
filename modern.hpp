@@ -70,15 +70,23 @@ template <class F> V decode(const V &x) {
 }
 
 // Work-efficient inclusive scan of affine maps, with initial state folded into leaf zero.
-inline std::vector<V> scan(const std::vector<V> &x, const V &decay, const V &initial, bool parallel) {
-    int n = x.size(), d = decay.size();
-    std::vector<V> b(n, V(d)), a(parallel ? n : 0, decay);
-    for (int i = 0; i < n; ++i)
+// decays holds one vector shared by all positions or one vector per position.
+inline std::vector<V> scan(const std::vector<V> &x, const std::vector<V> &decays, const V &initial,
+                           bool parallel) {
+    int n = x.size(), d = initial.size();
+    auto decay = [&](int i) -> const V & { return decays[decays.size() == 1 ? 0 : i]; };
+    std::vector<V> b(n, V(d)), a;
+    if (parallel)
+        for (int i = 0; i < n; ++i)
+            a.push_back(decay(i));
+    for (int i = 0; i < n; ++i) {
+        const V &l = decay(i);
         for (int j = 0; j < d; ++j) {
-            b[i][j] = (1 - decay[j]) * x[i][j];
+            b[i][j] = (1 - l[j]) * x[i][j];
             if (!parallel || !i)
-                b[i][j] += decay[j] * (i ? b[i - 1][j] : initial[j]);
+                b[i][j] += l[j] * (i ? b[i - 1][j] : initial[j]);
         }
+    }
     if (!parallel)
         return b;
     auto merge = [&](int i, int k) {
@@ -110,6 +118,9 @@ inline std::vector<V> scan(const std::vector<V> &x, const V &decay, const V &ini
         }
     }
     return b;
+}
+inline std::vector<V> scan(const std::vector<V> &x, const V &decay, const V &initial, bool parallel) {
+    return scan(x, std::vector<V>{decay}, initial, parallel);
 }
 
 struct Optimizer {
@@ -240,13 +251,44 @@ struct Config {
     bool symmetric = false, overlap = false, learn_decay = false;
     float anchor_tau = 0, context_gain = 0;
     int fast = 0;
+    // Base model since HLRCBIN9: a causal depthwise convolution over the byte vectors,
+    // input-dependent L2 decay and RMS normalisation of the L3 input.
+    int conv = 4;
+    bool state_norm = true, selective = true;
+    // Longest L2 time scale in bytes; the shortest is 4.
+    float max_tau = 16;
     void check_memory() const {
         arch.validate(d);
         if (!std::isfinite(anchor_tau) || anchor_tau < 0 || !(context_gain >= 0 && context_gain <= 1) ||
             fast < 0 || fast > d)
             throw std::invalid_argument("invalid anchor-tau, context-gain or fast-channels");
+        if (conv < 0 || conv > 64 || !std::isfinite(max_tau) || max_tau < 4 || max_tau > 1e9f)
+            throw std::invalid_argument("conv-width must be 0-64 and max-tau 4 or more");
     }
 };
+// Trainable tensors in storage order. Model builds the same list.
+inline std::vector<size_t> tensor_sizes(const Config &c) {
+    size_t d = c.d;
+    bool hlrc = c.kind == "hlrc";
+    std::vector<size_t> sizes{256 * d, 256 * d};
+    sizes.insert(sizes.end(), c.kind == "gru" || c.kind == "transformer" ? 6 : 2, d * d);
+    if (!hlrc)
+        return sizes;
+    sizes.push_back(d);
+    if (c.learn_decay)
+        sizes.push_back(d);
+    if (c.conv)
+        sizes.push_back(c.conv * d);
+    if (c.selective)
+        sizes.push_back(d * d);
+    if (c.arch.on(research::Shift))
+        sizes.push_back(256 * d);
+    if (c.arch.on(research::Associative)) {
+        sizes.push_back((3 * d + c.arch.heads) * d);
+        sizes.push_back(d * d);
+    }
+    return sizes;
+}
 struct Plateau {
     bool enabled = true;
     int patience = 3, stale = 0;
@@ -289,8 +331,8 @@ struct Plateau {
 
 // Native-endian FP32. Reject incompatible hosts before allocating weights.
 struct ModelHeader {
-    static constexpr std::string_view magic = "HLRCBIN8";
-    static constexpr uint32_t header_bytes = 252;
+    static constexpr std::string_view magic = "HLRCBIN9";
+    static constexpr uint32_t header_bytes = 272;
     Config config;
     int length = 64, batch = 64;
     float lr = .05f;
@@ -300,21 +342,21 @@ struct ModelHeader {
     Training training{};
     bool compact = false;
     size_t payload_size() const {
-        size_t d = config.d;
-        auto size = [&](size_t n) { return quant::bytes(n, config.weight_bits); };
-        size_t result = 2 * size(256 * d) +
-                        (config.kind == "gru" || config.kind == "transformer" ? 6 : 2) * size(d * d);
-        if (config.kind == "hlrc")
-            result += (1 + config.learn_decay) * size(d);
+        size_t result = 0;
+        for (size_t n : tensor_sizes(config))
+            result += quant::bytes(n, config.weight_bits);
         if (!compact)
             result += size_t(count()) * 4 * opt.buffers();
         return result;
     }
 
     uint32_t count() const {
-        uint32_t d = config.d;
-        return 512 * d + (config.kind == "gru" || config.kind == "transformer" ? 6 : 2) * d * d +
-               (config.kind == "hlrc" ? d * (1 + config.learn_decay) : 0);
+        size_t n = 0;
+        for (size_t k : tensor_sizes(config))
+            n += k;
+        if (n > UINT32_MAX)
+            throw std::runtime_error("too many parameters");
+        return n;
     }
     void validate() const {
         const auto &a = config;
@@ -390,6 +432,10 @@ struct ModelHeader {
         word(uint32_t(training.dataset >> 32));
         word(compact);
         config.arch.write(word, real);
+        word(config.conv);
+        word(config.state_norm | config.selective << 1);
+        real(config.max_tau);
+        word(0);
     }
     static ModelHeader read(std::istream &in) {
         static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
@@ -497,6 +543,17 @@ struct ModelHeader {
             fail();
         h.compact = flag;
         a.arch.read(integer, real);
+        a.conv = integer();
+        auto base = word();
+        if (base > 3)
+            fail();
+        a.state_norm = base & 1;
+        a.selective = base & 2;
+        a.max_tau = real();
+        if (word())
+            fail();
+        if (a.kind != "hlrc" && (a.arch.mask || a.conv || a.state_norm || a.selective))
+            fail();
         if (n != h.count())
             fail();
         h.validate();
@@ -522,7 +579,9 @@ struct ModelHeader {
                   << " anchor_exploration=" << a.arch.exploration
                   << " solver_history=" << a.arch.history << " second_order_gain=" << a.arch.gain
                   << " boundary_threshold=" << a.arch.threshold
-                  << " hypothesis_dim=" << a.arch.width;
+                  << " hypothesis_dim=" << a.arch.width << " associative_heads=" << a.arch.heads;
+        std::cout << " conv_width=" << a.conv << " state_norm=" << a.state_norm
+                  << " selective_decay=" << a.selective << " max_tau=" << a.max_tau;
         std::cout << " symmetric=" << a.symmetric << " anchor_tau=" << a.anchor_tau
                   << " context_gain=" << a.context_gain << " overlap=" << a.overlap
                   << " fast_channels=" << a.fast << " learn_decay=" << a.learn_decay
@@ -741,6 +800,12 @@ struct State {
     research::Memory memory;
     V h;
     std::vector<std::pair<float, V>> keys;
+    // Raw byte vectors before the current block, oldest first, for the causal convolution.
+    std::vector<V> past;
+    // Previous byte for byte-shift, -1 at the start of a sequence.
+    int last = -1;
+    // Associative memory matrices, heads x (d/heads) x (d/heads).
+    V assoc;
     explicit State(int d) : h(d) {}
 };
 
@@ -755,16 +820,22 @@ struct Model : Tape {
     V decay;
     Training training;
     std::deque<Param> p;
+    // Optional tensors; -1 when absent.
+    int conv_p = -1, gate_p = -1, shift_p = -1, assoc_p = -1;
     Model(Config cfg, std::mt19937 &rng, Optimizer optimizer = {})
         : rotation(0), c(cfg), d(c.d), opt(optimizer) {
         if (d < 1 || d > 2048 || c.anchors < 0 || c.levels < 0 || c.levels > 20 || c.lo < 1 ||
             c.hi < c.lo || c.hi > 512 || !(c.tol >= 0) || !(c.beta >= 0 && c.beta <= 1))
             throw std::invalid_argument("model dimensions");
+        if (c.kind != "hlrc") {
+            c.conv = 0;
+            c.state_norm = c.selective = false;
+        }
         c.check_memory();
         rotation = research::Rotation(c.arch.phase_dim(d));
         decay.assign(d, .85f);
         for (int j = 0; j < d && c.multi; ++j)
-            decay[j] = std::exp(-1 / std::exp(std::log(4.) + std::log(16384.) * j / std::max(1, d - 1)));
+            decay[j] = std::exp(-1 / std::exp(std::log(4.) + std::log(c.max_tau / 4.) * j / std::max(1, d - 1)));
         // Reserve fast channels for local byte order, keeping long time scales.
         for (int j = 0; j < c.fast; ++j)
             decay[j] = .1f + .5f * float(j) / std::max(1, c.fast - 1);
@@ -786,6 +857,29 @@ struct Model : Tape {
             for (int j = 0; j < d; ++j)
                 p[5].w[j] = std::log(decay[j] / (1 - decay[j]));
         }
+        auto tensor = [&](size_t n, float sd) {
+            p.emplace_back(n, rng, sd);
+            return int(p.size()) - 1;
+        };
+        if (c.kind == "hlrc") {
+            if (c.conv)
+                conv_p = tensor(c.conv * d, .3f);
+            // Zero gate weights start from the fixed time scales.
+            if (c.selective)
+                gate_p = tensor(d * d, 0);
+            if (c.arch.on(research::Shift))
+                shift_p = tensor(256 * d, .08f);
+            if (c.arch.on(research::Associative)) {
+                assoc_p = tensor((3 * d + c.arch.heads) * d, .6f / std::sqrt(float(d)));
+                tensor(d * d, .6f / std::sqrt(float(d)));
+            }
+        }
+        auto sizes = tensor_sizes(c);
+        if (sizes.size() != p.size())
+            throw std::logic_error("tensor layout");
+        for (size_t k = 0; k < p.size(); ++k)
+            if (sizes[k] != p[k].w.size())
+                throw std::logic_error("tensor layout");
         update(0);
     }
     void refresh_decay() {
@@ -793,6 +887,10 @@ struct Model : Tape {
             for (int j = 0; j < d; ++j)
                 decay[j] = 1.f / (1.f + std::exp(-(c.weight_bits == 32 ? p[5].w[j] : p[5].cache[j])));
     }
+    bool convolving() const { return c.conv && conv_p >= 0; }
+    bool selective() const { return c.selective && gate_p >= 0; }
+    bool shifting() const { return c.arch.on(research::Shift) && shift_p >= 0; }
+    bool associative() const { return c.arch.on(research::Associative) && assoc_p >= 0; }
     Optimizer opt;
     Sampling sampling;
     bool diagnostics = false;
@@ -936,37 +1034,211 @@ struct Model : Tape {
             v.refresh(c);
         refresh_decay();
     }
+    V decay_logits() const {
+        V base(d);
+        for (int j = 0; j < d; ++j)
+            base[j] = std::log(decay[j] / (1 - decay[j]));
+        return base;
+    }
+    // Input-dependent decay: lambda = sigmoid(logit(decay) + W a).
+    void gate(const float *a, const V &base, V &out) const {
+        const float *w = p[gate_p].cache.data();
+        for (int j = 0; j < d; ++j)
+            out[j] = 1 / (1 + std::exp(-(base[j] + dot(w + j * d, a, d))));
+    }
     IDs recurrence(const IDs &inputs, const V &initial) {
+        int n = inputs.size();
         std::vector<V> data;
         for (int a : inputs)
             data.push_back(x(a));
+        auto lam = std::make_shared<std::vector<V>>();
+        if (selective()) {
+            lam->assign(n, V(d));
+            V base = decay_logits();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (c.parallel && n >= 32)
+#endif
+            for (int t = 0; t < n; ++t)
+                gate(data[t].data(), base, (*lam)[t]);
+        } else
+            lam->push_back(decay);
+        auto at = [lam](int t) -> const V & { return (*lam)[lam->size() == 1 ? 0 : t]; };
         IDs states;
-        for (auto &v : scan(data, decay, initial, c.parallel)) {
+        for (auto &v : scan(data, *lam, initial, c.parallel)) {
+            int t = states.size();
             if (!rotation.cs.empty())
-                rotation.step(states.empty() ? initial : x(states.back()), data[states.size()], decay,
-                              v);
+                rotation.step(t ? x(states.back()) : initial, data[t], at(t), v);
             states.push_back(put(v));
         }
         ops.emplace_back([=] {
+            const bool gated = lam->size() > 1;
+            V dl(d);
             for (int t = int(states.size()) - 1; t >= 0; --t) {
+                const V &l = at(t);
+                std::fill(dl.begin(), dl.end(), 0);
                 if (!rotation.cs.empty())
-                    rotation.backward(g(states[t]), x(inputs[t]), initial,
-                                      t ? &x(states[t - 1]) : nullptr, decay, g(inputs[t]),
-                                      t ? &g(states[t - 1]) : nullptr,
-                                      c.learn_decay ? &p[5].g : nullptr);
+                    rotation.backward(g(states[t]), x(inputs[t]), initial, t ? &x(states[t - 1]) : nullptr,
+                                      l, g(inputs[t]), t ? &g(states[t - 1]) : nullptr, &dl);
                 for (int j = 2 * rotation.cs.size(); j < d; ++j) {
                     float grad = g(states[t])[j];
-                    if (c.learn_decay) {
-                        float previous = t ? x(states[t - 1])[j] : initial[j];
-                        p[5].g[j] += grad * (previous - x(inputs[t])[j]) * decay[j] * (1 - decay[j]);
-                    }
-                    g(inputs[t])[j] += (1 - decay[j]) * grad;
+                    float previous = t ? x(states[t - 1])[j] : initial[j];
+                    dl[j] += grad * (previous - x(inputs[t])[j]) * l[j] * (1 - l[j]);
+                    g(inputs[t])[j] += (1 - l[j]) * grad;
                     if (t)
-                        g(states[t - 1])[j] += decay[j] * grad;
+                        g(states[t - 1])[j] += l[j] * grad;
                 }
+                if (c.learn_decay)
+                    for (int j = 0; j < d; ++j)
+                        p[5].g[j] += dl[j];
+                if (gated)
+                    dense_backward(p[gate_p], x(inputs[t]).data(), dl.data(), g(inputs[t]).data(), d, d);
             }
         });
         return states;
+    }
+    // Causal depthwise convolution with a residual path: a_t + sum_k w_k * a_{t-k}.
+    IDs convolve(const IDs &inputs, std::vector<V> &past) {
+        const int n = inputs.size(), k = c.conv;
+        past.resize(k - 1, V(d));
+        auto earlier = std::make_shared<std::vector<V>>(past);
+        IDs out(n);
+        const float *w = p[conv_p].cache.data();
+        auto source = [this, earlier, inputs, k](int t, int i) -> const V & {
+            return t - i >= 0 ? x(inputs[t - i]) : (*earlier)[k - 1 + t - i];
+        };
+        for (int t = 0; t < n; ++t) {
+            V y = x(inputs[t]);
+            for (int i = 0; i < k; ++i) {
+                const V &src = source(t, i);
+                for (int j = 0; j < d; ++j)
+                    y[j] += w[i * d + j] * src[j];
+            }
+            out[t] = put(y);
+        }
+        for (int t = 0; t < n && k > 1; ++t) {
+            past.erase(past.begin());
+            past.push_back(x(inputs[t]));
+        }
+        ops.emplace_back([=] {
+            auto &wp = p[conv_p];
+            for (int t = n - 1; t >= 0; --t) {
+                const V &gy = g(out[t]);
+                for (int j = 0; j < d; ++j)
+                    g(inputs[t])[j] += gy[j];
+                for (int i = 0; i < k; ++i) {
+                    const V &src = source(t, i);
+                    for (int j = 0; j < d; ++j) {
+                        wp.g[i * d + j] += gy[j] * src[j];
+                        if (t - i >= 0)
+                            g(inputs[t - i])[j] += wp.cache[i * d + j] * gy[j];
+                    }
+                }
+            }
+        });
+        return out;
+    }
+    // y = h / rms(h).
+    int rms_norm(int a) {
+        V y = x(a);
+        float scale = 1 / std::sqrt(dot(y.data(), y.data(), d) / d + 1e-5f);
+        for (float &z : y)
+            z *= scale;
+        int u = put(y);
+        ops.emplace_back([=] {
+            float inner = dot(g(u).data(), x(u).data(), d) / d;
+            for (int j = 0; j < d; ++j)
+                g(a)[j] += scale * (g(u)[j] - x(u)[j] * inner);
+        });
+        return u;
+    }
+    // DeltaNet: per head read o = S q, then S += beta (v - S k) k^T with unit q and k.
+    // The matrices carry across blocks without gradient.
+    IDs associate(const IDs &inputs, V &memory) {
+        const int n = inputs.size(), heads = c.arch.heads, e = d / heads, width = 3 * d + heads;
+        memory.resize(size_t(heads) * e * e);
+        auto saved = std::make_shared<std::vector<V>>();
+        auto proj = std::make_shared<std::vector<V>>(n);
+        auto norms = std::make_shared<std::vector<V>>(n, V(2 * heads));
+        IDs reads(n);
+        const float *w = p[assoc_p].cache.data();
+        for (int t = 0; t < n; ++t) {
+            V &u = (*proj)[t];
+            u.resize(width);
+            for (int i = 0; i < width; ++i)
+                u[i] = dot(w + size_t(i) * d, x(inputs[t]).data(), d);
+            for (int h = 0; h < heads; ++h)
+                for (int part = 0; part < 2; ++part) {
+                    float *v = u.data() + part * d + h * e;
+                    float r = std::sqrt(dot(v, v, e)) + 1e-6f;
+                    (*norms)[t][2 * h + part] = r;
+                    for (int j = 0; j < e; ++j)
+                        v[j] /= r;
+                }
+            saved->push_back(memory);
+            V o(d);
+            for (int h = 0; h < heads; ++h) {
+                float *S = memory.data() + size_t(h) * e * e;
+                const float *q = u.data() + h * e, *key = u.data() + d + h * e, *v = u.data() + 2 * d + h * e;
+                float beta = 1 / (1 + std::exp(-u[3 * d + h]));
+                for (int i = 0; i < e; ++i)
+                    o[h * e + i] = dot(S + i * e, q, e);
+                for (int i = 0; i < e; ++i) {
+                    float delta = beta * (v[i] - dot(S + i * e, key, e));
+                    for (int j = 0; j < e; ++j)
+                        S[i * e + j] += delta * key[j];
+                }
+            }
+            reads[t] = put(o);
+        }
+        ops.emplace_back([=] {
+            auto &wp = p[assoc_p];
+            V dS(size_t(heads) * e * e), du(width), pre(width), dk(e), dq(e), diff(e);
+            for (int t = n - 1; t >= 0; --t) {
+                const V &u = (*proj)[t], &before = (*saved)[t], &go = g(reads[t]);
+                std::fill(du.begin(), du.end(), 0);
+                for (int h = 0; h < heads; ++h) {
+                    const float *S = before.data() + size_t(h) * e * e;
+                    float *G = dS.data() + size_t(h) * e * e;
+                    const float *q = u.data() + h * e, *key = u.data() + d + h * e, *v = u.data() + 2 * d + h * e;
+                    float beta = 1 / (1 + std::exp(-u[3 * d + h])), dbeta = 0;
+                    std::fill(dk.begin(), dk.end(), 0);
+                    std::fill(dq.begin(), dq.end(), 0);
+                    // Write: G is dL/dS_t; diff = v - S_{t-1} k.
+                    for (int i = 0; i < e; ++i) {
+                        diff[i] = v[i] - dot(S + i * e, key, e);
+                        float gd = dot(G + i * e, key, e);
+                        dbeta += gd * diff[i];
+                        float ddiff = beta * gd;
+                        du[2 * d + h * e + i] += ddiff;
+                        for (int j = 0; j < e; ++j) {
+                            dk[j] += beta * G[i * e + j] * diff[i] - S[i * e + j] * ddiff;
+                            G[i * e + j] -= ddiff * key[j];
+                        }
+                    }
+                    // Read: o = S_{t-1} q.
+                    for (int i = 0; i < e; ++i) {
+                        float gi = go[h * e + i];
+                        for (int j = 0; j < e; ++j) {
+                            dq[j] += S[i * e + j] * gi;
+                            G[i * e + j] += gi * q[j];
+                        }
+                    }
+                    du[3 * d + h] = dbeta * beta * (1 - beta);
+                    // Unit-length projection.
+                    for (int part = 0; part < 2; ++part) {
+                        const float *unit = part ? key : q;
+                        const V &grad = part ? dk : dq;
+                        float r = (*norms)[t][2 * h + part], inner = dot(grad.data(), unit, e);
+                        for (int j = 0; j < e; ++j)
+                            du[part * d + h * e + j] = (grad[j] - unit[j] * inner) / r;
+                    }
+                }
+                // Rebuild the projection input gradient; v entries are accumulated above.
+                pre = du;
+                dense_backward(wp, x(inputs[t]).data(), pre.data(), g(inputs[t]).data(), d, width);
+            }
+        });
+        return reads;
     }
     // One contiguous history per position: z0, tanh0, z1, tanh1, ...
     // Retained across blocks. Only the actual iteration count is replayed.
@@ -1183,9 +1455,20 @@ struct Model : Tape {
             h = add(h, attend(a, keys, keys, true));
         return h;
     }
-    IDs full(const IDs &input, State &state) {
+    // Base additions after the anchors: byte-shift, RMS norm, then the associative read.
+    int finish(int h, int last, int read) {
+        if (shifting() && last >= 0)
+            h = add(h, row(p[shift_p], last, d));
+        if (c.state_norm)
+            h = rms_norm(h);
+        if (read >= 0)
+            h = add(h, linear(p[assoc_p + 1], read));
+        return h;
+    }
+    IDs full(const IDs &input, State &state, std::string_view bytes) {
         int initial = put(state.h);
         auto states = recurrence(input, state.h);
+        IDs reads = associative() ? associate(input, state.assoc) : IDs(input.size(), -1);
         std::vector<std::pair<float, int>> bank;
         for (auto &k : state.keys)
             bank.emplace_back(k.first, put(k.second));
@@ -1199,8 +1482,9 @@ struct Model : Tape {
                                                 measuring ? &counters : nullptr);
             int h = mix(a, current, prev, bank,
                         c.arch.on(research::Utility) ? &state.memory.utility : nullptr);
-            y.push_back(h);
+            y.push_back(finish(h, t ? uint8_t(bytes[t - 1]) : state.last, reads[t]));
         }
+        state.last = uint8_t(bytes.back());
         state.h = x(states.back());
         state.keys.clear();
         for (auto k : bank)
@@ -1258,7 +1542,9 @@ struct Model : Tape {
         IDs inputs;
         for (unsigned char ch : bytes)
             inputs.push_back(row(p[0], ch, d));
-        auto y = c.kind == "hlrc" ? full(inputs, state) : control(inputs, state);
+        if (c.kind == "hlrc" && convolving())
+            inputs = convolve(inputs, state.past);
+        auto y = c.kind == "hlrc" ? full(inputs, state, bytes) : control(inputs, state);
         return project(y);
     }
     double block(std::string_view bytes, State &state, bool train) {
@@ -1345,7 +1631,8 @@ struct Model : Tape {
     struct DecodeCache {
         State state;
         int pos = 0;
-        std::vector<V> tree, prefix, grid[2];
+        // tree holds subtree sums and their decay products.
+        std::vector<V> tree, product, prefix, grid[2];
         explicit DecodeCache(int d) : state(d) {}
     };
     V incremental(uint8_t byte, int len, DecodeCache &cache) {
@@ -1359,28 +1646,36 @@ struct Model : Tape {
         int t = cache.pos++;
         auto &state = cache.state;
         reset();
-        int a = row(p[0], byte, d), previous = put(state.h);
-        V b(d), factor = decay;
+        int a = row(p[0], byte, d);
+        if (convolving())
+            a = convolve({a}, state.past).front();
+        int previous = put(state.h);
+        V lam = decay;
+        if (selective())
+            gate(x(a).data(), decay_logits(), lam);
+        V b(d), factor = lam;
         for (int j = 0; j < d; ++j) {
-            b[j] = (1 - decay[j]) * x(a)[j];
+            b[j] = (1 - lam[j]) * x(a)[j];
             if (!c.parallel || !t)
-                b[j] += decay[j] * state.h[j];
+                b[j] += lam[j] * state.h[j];
         }
         if (c.parallel) {
             int level = 0, n = t + 1;
             while (!(n & 1)) {
                 for (int j = 0; j < d; ++j) {
                     b[j] += factor[j] * cache.tree[level][j];
-                    factor[j] *= factor[j];
+                    factor[j] *= cache.product[level][j];
                 }
                 ++level;
                 n >>= 1;
             }
             if (int(cache.tree.size()) <= level) {
                 cache.tree.resize(level + 1);
+                cache.product.resize(level + 1);
                 cache.prefix.resize(level + 1);
             }
             cache.tree[level] = b;
+            cache.product[level] = factor;
             if (n > 1) {
                 int k = level + 1;
                 for (int rest = n - 1; !(rest & 2); rest >>= 1)
@@ -1390,7 +1685,7 @@ struct Model : Tape {
             }
             cache.prefix[level] = b;
         }
-        rotation.step(state.h, x(a), decay, b);
+        rotation.step(state.h, x(a), lam, b);
         state.h = b;
         Bank bank;
         for (auto &k : state.keys)
@@ -1399,6 +1694,8 @@ struct Model : Tape {
         int current = state.memory.features(*this, a, put(b), previous, err, c.arch, nullptr);
         int h = mix(a, current, previous, bank,
                     c.arch.on(research::Utility) ? &state.memory.utility : nullptr);
+        h = finish(h, state.last, associative() ? associate({a}, state.assoc).front() : -1);
+        state.last = byte;
         state.keys.clear();
         for (auto k : bank)
             state.keys.emplace_back(k.first, x(k.second));
@@ -1478,7 +1775,9 @@ struct Model : Tape {
                 a.beta != c.beta || a.multi != c.multi || a.static_keys != c.static_keys ||
                 a.carry != c.carry || a.fast != c.fast || a.overlap != c.overlap ||
                 a.learn_decay != c.learn_decay || a.context_gain != c.context_gain ||
-                a.symmetric != c.symmetric || a.anchor_tau != c.anchor_tau)
+                a.symmetric != c.symmetric || a.anchor_tau != c.anchor_tau || a.conv != c.conv ||
+                a.state_norm != c.state_norm || a.selective != c.selective || a.max_tau != c.max_tau ||
+                tensor_sizes(a) != tensor_sizes(c))
                 throw std::runtime_error("incompatible weights/config");
             auto tmp = p;
             for (auto &v : tmp) {
@@ -1561,7 +1860,7 @@ inline int run(int argc, char **argv) {
     std::string best_path;
     Training training;
     bool save_best = false, stop = false, baseline = false, use_cache = true;
-    int stop_after = 10;
+    int stop_after = 10, init_seed = 42;
     std::string validation_path;
     double validation_split = 0.10;
     bool compare = false, explicit_path = false, info = false;
@@ -1609,6 +1908,18 @@ inline int run(int argc, char **argv) {
             numeric(c.context_gain);
         else if (k == "--fast-channels")
             numeric(c.fast);
+        else if (k == "--init-seed")
+            numeric(init_seed);
+        else if (k == "--conv-width")
+            numeric(c.conv);
+        else if (k == "--max-tau")
+            numeric(c.max_tau);
+        else if (k == "--state-norm" || k == "--selective-decay") {
+            auto v = value();
+            if (v != "true" && v != "false" && v != "1" && v != "0")
+                throw std::invalid_argument(k + " expects true or false");
+            (k == "--state-norm" ? c.state_norm : c.selective) = v == "true" || v == "1";
+        }
         else if (k == "--save-best")
             save_best = true;
         else if (k == "--best-weights")
@@ -1724,7 +2035,10 @@ inline int run(int argc, char **argv) {
     sampling.validate();
     opt.validate();
     auto initial_lr = [](int method) {
-        return method >= Optimizer::RMSProp ? .001f : method == Optimizer::Momentum ? .01f : .05f;
+        return method >= Optimizer::Adam      ? .01f
+               : method == Optimizer::RMSProp ? .001f
+               : method == Optimizer::Momentum ? .01f
+                                               : .05f;
     };
     if (!options.count("--lr"))
         cfg.lr = initial_lr(opt.method);
@@ -1800,6 +2114,10 @@ inline int run(int argc, char **argv) {
         check("--fast-channels", c.fast, saved.fast);
         check("--anchor-tau", c.anchor_tau, saved.anchor_tau);
         check("--context-gain", c.context_gain, saved.context_gain);
+        check("--conv-width", c.conv, saved.conv);
+        check("--state-norm", c.state_norm, saved.state_norm);
+        check("--selective-decay", c.selective, saved.selective);
+        check("--max-tau", c.max_tau, saved.max_tau);
         if (!options.count("--clip-norm"))
             training.clip = h.training.clip;
         if (!options.count("--warmup-steps"))
@@ -1829,7 +2147,10 @@ inline int run(int argc, char **argv) {
         cfg.dim = c.d;
         cfg.seq_len = h.length;
     }
+    const unsigned stored = c.arch.mask;
     c.arch.apply(architecture);
+    if (cfg.load_weights && ((c.arch.mask ^ stored) & research::trainable))
+        throw std::invalid_argument("associative-memory and byte-shift are fixed by the checkpoint");
     if (c.arch.on(research::Utility) && !c.anchors)
         throw std::invalid_argument("anchor-utility requires anchors");
     if (!plan.enabled && (options.count("--suite") || options.count("--seeds")))
@@ -1919,7 +2240,7 @@ inline int run(int argc, char **argv) {
     }
     for (auto kind : kinds) {
         c.kind = kind;
-        std::mt19937 rng(42);
+        std::mt19937 rng(init_seed);
         Config actual = c;
         if (kind != "hlrc")
             actual.arch = {};
@@ -2071,6 +2392,18 @@ inline int run(int argc, char **argv) {
                     model.c.arch.mask &= ~bit;
                     model.rotation = research::Rotation(model.c.arch.phase_dim(model.d));
                     report(std::string("no_") + research::names[j]);
+                }
+                if (saved.conv) {
+                    model.c.conv = 0;
+                    report("no_conv");
+                }
+                if (saved.selective) {
+                    model.c.selective = false;
+                    report("static_decay");
+                }
+                if (saved.state_norm) {
+                    model.c.state_norm = false;
+                    report("no_state_norm");
                 }
                 model.c.beta = .25f;
                 report("beta_025");

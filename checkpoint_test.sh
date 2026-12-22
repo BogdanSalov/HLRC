@@ -7,7 +7,7 @@ printf 'ROMEO: What light through yonder window breaks?' > "$tmp/data"
 ./hlrc --corpus "$tmp/data" --dim 9 --seq-len 7 --anchors 2 --levels 3 --max-iters 5 \
     --static --serial --beta .75 --single-scale --lr .02 --batch-size 3 --epochs 1 \
     --weights "$model" --gen-len 0 >/dev/null
-./hlrc --info --weights "$model" | grep 'version=8 model=hlrc dim=9 seq_len=7.*batch_size=3 lr=0.02 trained_epochs=1'
+./hlrc --info --weights "$model" | grep 'version=9 model=hlrc dim=9 seq_len=7.*batch_size=3 lr=0.02 trained_epochs=1'
 cp "$model" "$tmp/original"
 ./hlrc --load-weights --weights "$model" --prompt ROMEO > "$tmp/result"
 cmp "$model" "$tmp/original"
@@ -21,7 +21,7 @@ reject "$model" --dim 10
 reject "$model" --anchors 4
 head -c 100 "$model" > "$tmp/bad"
 reject "$tmp/bad"
-for tag in HLRCBIN7 HLRCBIN9; do
+for tag in HLRCBIN8 HLRCBINA; do
     { printf "$tag"; tail -c +9 "$model"; } > "$tmp/bad"
     reject "$tmp/bad"
 done

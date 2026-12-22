@@ -14,7 +14,7 @@ for opt in sgd momentum rmsprop adam adamw; do
 done
 ./hlrc evaluate --corpus "$tmp/input" --weights "$tmp/part" --ablate >"$tmp/score"
 grep -q '^val_loss=' "$tmp/score"
-test "$(grep -c '^ablation=' "$tmp/score")" -eq 7
+test "$(grep -c '^ablation=' "$tmp/score")" -eq 10
 ./hlrc evaluate --validation-file "$tmp/input" --weights "$tmp/part" >/dev/null
 for run in 1 2; do
     ./hlrc generate --weights "$tmp/part" --seed 22 --top-k 5 --top-p .9 --temperature .8 >"$tmp/gen$run"

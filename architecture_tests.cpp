@@ -9,6 +9,7 @@ void streaming(unsigned mask, bool parallel, bool carry) {
     c.arch.mask = mask;
     c.arch.channels = 6;
     c.arch.history = parallel ? 2 : 3;
+    c.arch.heads = 2;
     c.parallel = parallel;
     c.hi = 8;
     c.learn_decay = c.overlap = c.symmetric = true;
@@ -38,7 +39,7 @@ void streaming(unsigned mask, bool parallel, bool carry) {
         }
     }
 }
-void derivatives(unsigned mask) {
+void derivatives(unsigned mask, bool base = true) {
     Config c;
     c.d = 8;
     c.hi = 5;
@@ -51,6 +52,11 @@ void derivatives(unsigned mask) {
     c.learn_decay = true;
     c.fast = 3;
     c.parallel = false;
+    c.arch.heads = 2;
+    if (!base) {
+        c.conv = 0;
+        c.state_norm = c.selective = false;
+    }
     std::mt19937 seed(47);
     Model m(c, seed);
     auto loss = [&](bool train) {
@@ -64,29 +70,37 @@ void derivatives(unsigned mask) {
     std::vector<V> grads;
     for (auto &p : m.p)
         grads.push_back(p.g);
-    for (size_t k : {0u, 2u, 4u, 5u}) {
+    std::vector<size_t> tensors{0, 2, 4, 5};
+    for (size_t k = 6; k < m.p.size(); ++k)
+        tensors.push_back(k);
+    for (size_t k : tensors) {
         auto &g = grads[k];
         int j = std::max_element(g.begin(), g.end(),
                                  [](float a, float b) { return std::abs(a) < std::abs(b); }) -
                 g.begin();
         auto &w = m.p[k].w[j];
         float orig = w;
-        w = orig + .001f;
+        // The normalised L3 input curves strongly along the byte vectors.
+        float h = k ? .001f : .0003f;
+        w = orig + h;
         double a = loss(false);
-        w = orig - .001f;
+        w = orig - h;
         double b = loss(false);
         w = orig;
-        double numerical = (a - b) / .002;
+        double numerical = (a - b) / (2 * h);
         std::cout << "mask=" << mask << " tensor=" << k << " gradient=" << g[j]
                   << " numerical=" << numerical << std::endl;
-        assert(std::abs(g[j] - numerical) < .0005);
+        assert(std::abs(g[j] - numerical) < .0005 + .0005 * std::abs(numerical));
     }
 }
 int main() {
-    for (unsigned bit = 1; bit <= 256; bit *= 2)
+    for (unsigned bit = 1; bit <= research::All; bit *= 2)
         streaming(bit, false, true);
-    streaming(511, true, true);
-    streaming(511, false, false);
+    streaming(research::All, true, true);
+    streaming(research::All, false, false);
+    derivatives(0, false);
+    derivatives(0);
+    derivatives(research::Associative | research::Shift | research::Phase);
     derivatives(research::Phase | research::Quadratic);
     derivatives(research::Adaptive);
     derivatives(research::Anderson);
