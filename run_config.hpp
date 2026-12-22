@@ -67,7 +67,7 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
         }
         if (key.empty() || (value.empty() && key != "prompt"))
             error("empty key or value");
-        if (key == "corpus" || key == "weights" || key == "validation-file")
+        if (key == "corpus" || key == "weights" || key == "best-weights" || key == "validation-file")
             value = (path.parent_path() / value).string();
         if (!command.empty() && key == "mode")
             error("mode is selected by the command");
@@ -128,8 +128,9 @@ inline std::vector<std::string> expand(int argc, char **argv) {
         throw std::invalid_argument(
             "expected mode = train, resume, generate, evaluate, info or compare");
 
-    const Keys flags{"diagnostics", "ablate", "half",         "no-log",
-                     "serial",      "reset",  "single-scale", "static"};
+    const Keys flags{"diagnostics", "ablate",       "half",           "no-log",    "serial",
+                     "reset",       "single-scale", "static",         "symmetric", "overlap",
+                     "learn-decay", "save-best",    "early-stopping", "no-cache",  "ngrams"};
     Keys allowed;
     if (!compare)
         allowed.insert("weights");
@@ -148,7 +149,8 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     if (train || compare) {
         allowed.insert({"dim", "seq-len", "anchors", "levels", "min-iters", "max-iters", "tol", "beta",
                         "lr", "batch-size", "threads"});
-        allowed.insert(flags.begin(), flags.end());
+        allowed.insert({"half", "no-log", "serial", "reset", "single-scale", "static", "symmetric",
+                        "overlap", "learn-decay", "anchor-tau", "context-gain", "fast-channels"});
         if (compare) {
             allowed.erase("diagnostics");
             allowed.erase("ablate");
@@ -156,6 +158,14 @@ inline std::vector<std::string> expand(int argc, char **argv) {
         if (train)
             allowed.insert("model");
     }
+    if (train || resume || compare)
+        allowed.insert({"clip-norm", "warmup-steps", "ngrams"});
+    if (train || resume)
+        allowed.insert({"save-best", "best-weights", "early-stopping", "early-stopping-patience"});
+    if (train || resume || generate)
+        allowed.insert("no-cache");
+    if (eval)
+        allowed.insert({"diagnostics", "ngrams"});
     for (const auto &entry : opts)
         if (!allowed.count(entry.first))
             throw std::invalid_argument("option " + entry.first + " is not valid for mode " + mode);
@@ -184,6 +194,9 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     };
     if (!compare) {
         require("weights");
+        if (opts.count("best-weights") && std::filesystem::exists(opts["best-weights"]) &&
+            std::filesystem::equivalent(optsPath, opts["best-weights"]))
+            throw std::invalid_argument("best weights path points to config");
         if (std::filesystem::exists(opts["weights"]) &&
             std::filesystem::equivalent(optsPath, opts["weights"]))
             throw std::invalid_argument("weights path points to config");

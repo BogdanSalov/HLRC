@@ -18,5 +18,10 @@ for beta in 0.10 0.25 0.50 0.75; do
     run "beta_$beta" --beta "$beta"
 done
 run dim128 --dim 128
-run gram --norm-bound gram
-run adamw --optimizer adamw --lr 0.001
+run classic --norm-bound classic
+run sgd --optimizer sgd --lr 0.05
+run longer_solver --max-iters 16 --tol 0.0001
+run learned --learn-decay
+run no_fast --fast-channels 0
+run no_aging --anchor-tau 0
+run no_context --context-gain 0

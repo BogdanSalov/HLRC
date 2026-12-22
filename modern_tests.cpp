@@ -34,7 +34,8 @@ void check_solver(int dim, float tolerance) {
                     ++m.iterations;
                     bool done = i >= cfg.lo && norm(delta) < cfg.tol * (norm(m.x(z)) + 1e-8f);
                     z = next;
-                    if (done) break;
+                    if (done)
+                        break;
                 }
                 outputs.push_back(z);
             }
@@ -78,7 +79,56 @@ void check_training_options() {
         assert(sampling.sample({-1, 3, 2}, rng) == 1);
 }
 
+void check_upgrade() {
+    Config c;
+    c.d = 9;
+    c.fast = 3;
+    c.overlap = c.symmetric = c.learn_decay = true;
+    c.context_gain = .25f;
+    c.anchor_tau = 16;
+    std::mt19937 rng(29);
+    for (bool parallel : {true, false}) {
+        c.parallel = parallel;
+        Model m(c, rng);
+        Model::DecodeCache cache(c.d);
+        State state(c.d);
+        for (int block = 0; block < 3; ++block) {
+            std::string s;
+            for (int i = 0; i < 35; ++i)
+                s += char(rng() % 12);
+            auto ids = m.forward(s, state);
+            std::vector<V> logits;
+            for (int id : ids)
+                logits.push_back(m.x(id));
+            for (int i = 0; i < 35; ++i)
+                near(m.incremental(s[i], 35, cache), logits[i]);
+        }
+        const char *sample = "abcbabaccdcacbcde";
+        State fresh(c.d);
+        m.block(sample, fresh, true);
+        auto &dec = m.p[5];
+        int j = std::max_element(dec.g.begin(), dec.g.end(),
+                                 [](float a, float b) { return std::abs(a) < std::abs(b); }) -
+                dec.g.begin();
+        float orig = dec.w[j];
+        auto loss = [&](float change) {
+            dec.w[j] = orig + change;
+            m.refresh_decay();
+            State tmp(c.d);
+            return m.block(sample, tmp, false);
+        };
+        double numeric = (loss(.005f) - loss(-.005f)) / .01;
+        assert(std::abs(dec.g[j]) > 1e-6 && std::abs(dec.g[j] - numeric) < .00025);
+        m.training.warmup = 2;
+        m.training.clip = .01f;
+        m.p[0].g[0] = 100;
+        float start = m.p[0].w[0];
+        m.update(1, 1);
+        assert(m.last_lr == .5f && m.clipped == 1 && std::abs(m.p[0].w[0] - start) <= .00501f);
+    }
+}
 int main() {
+    check_upgrade();
     check_training_options();
 #ifdef _OPENMP
     omp_set_num_threads(3);
@@ -146,7 +196,8 @@ int main() {
     chunk[15] = 0;
     keyModel.forward(chunk, bank);
     assert(bank.keys.size() == 2);
-    assert(std::any_of(bank.keys.begin(), bank.keys.end(), [](const auto &k){return k.second[1] == 1;}));
+    assert(
+        std::any_of(bank.keys.begin(), bank.keys.end(), [](const auto &k) { return k.second[1] == 1; }));
 
     State state(9);
     const char *text = "abacdefg";

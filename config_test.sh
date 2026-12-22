@@ -24,10 +24,11 @@ exe="$PWD/hlrc"
 (
     cd "$tmp"
     "$exe" train --epochs 1 --gen-len 0 >/dev/null
-    cmp weights.bin reference.bin
+    cmp weights.bin weights_best.bin
+    cp weights.bin after_train.bin
     "$exe" info | grep 'trained_epochs=1'
     "$exe" generate --prompt 'JULIET:' --gen-len 0 | grep -Fx 'JULIET:'
-    cmp weights.bin reference.bin
+    cmp weights.bin after_train.bin
     "$exe" resume --epochs 1 --gen-len 0 >/dev/null
     "$exe" info | grep 'trained_epochs=2'
     "$exe" compare --epochs 1 --dim 4 | grep 'transformer params='

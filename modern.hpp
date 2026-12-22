@@ -1,4 +1,5 @@
 #pragma once
+#include "training.hpp"
 #include <deque>
 #include <functional>
 #include <set>
@@ -181,6 +182,17 @@ struct Config {
     float tol = 1e-4f, beta = .5f;
     bool half = false, parallel = true, carry = true, multi = true, static_keys = false, log = true;
     std::string kind = "hlrc";
+    bool symmetric = false, overlap = false, learn_decay = false;
+    float anchor_tau = 0, context_gain = 0;
+    int fast = 0;
+    bool upgraded() const {
+        return symmetric || overlap || learn_decay || anchor_tau || context_gain || fast;
+    }
+    void check_memory() const {
+        if (!std::isfinite(anchor_tau) || anchor_tau < 0 || !(context_gain >= 0 && context_gain <= 1) ||
+            fast < 0 || fast > d)
+            throw std::invalid_argument("invalid anchor-tau, context-gain or fast-channels");
+    }
 };
 struct Plateau {
     bool enabled = true;
@@ -230,15 +242,18 @@ struct ModelHeader {
     uint64_t epochs = 0;
     Plateau schedule{};
     Optimizer opt{};
+    Training training{};
     int version = 4;
 
     uint32_t count() const {
         uint32_t d = config.d;
         return 512 * d + (config.kind == "gru" || config.kind == "transformer" ? 6 : 2) * d * d +
-               (config.kind == "hlrc" ? d : 0);
+               (config.kind == "hlrc" ? d * (1 + config.learn_decay) : 0);
     }
     void validate() const {
         const auto &a = config;
+        training.validate();
+        config.check_memory();
         schedule.validate();
         opt.validate();
         if ((a.kind != "hlrc" && a.kind != "rnn" && a.kind != "gru" && a.kind != "transformer") ||
@@ -254,9 +269,10 @@ struct ModelHeader {
         auto word = [&](uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         auto real = [&](float v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
-        bool extended = opt.method != Optimizer::SGD || opt.tight;
-        out.write(extended ? "HLRCBIN5" : "HLRCBIN4", 8);
-        word(extended ? 156 : 136);
+        bool v6 = config.upgraded() || training.active();
+        bool extended = v6 || opt.method != Optimizer::SGD || opt.tight;
+        out.write(v6 ? "HLRCBIN6" : extended ? "HLRCBIN5" : "HLRCBIN4", 8);
+        word(v6 ? 208 : extended ? 156 : 136);
         word(0x01020304);
         word(256);
         word(32);
@@ -294,6 +310,20 @@ struct ModelHeader {
             word(uint32_t(opt.step));
             word(uint32_t(opt.step >> 32));
             real(opt.decay);
+            if (v6) {
+                word(config.symmetric | config.overlap << 1 | config.learn_decay << 2);
+                real(config.anchor_tau);
+                real(config.context_gain);
+                word(config.fast);
+                real(training.clip);
+                word(training.warmup);
+                word(training.warmed);
+                word(training.patience);
+                word(training.stale);
+                out.write(reinterpret_cast<const char *>(&training.best), 8);
+                word(uint32_t(training.dataset));
+                word(uint32_t(training.dataset >> 32));
+            }
         }
     }
     static ModelHeader read(std::istream &in) {
@@ -322,11 +352,13 @@ struct ModelHeader {
         char magic[8];
         if (!in.read(magic, 8))
             fail();
-        bool v5 = std::string_view(magic, 8) == "HLRCBIN5";
+        bool v6 = std::string_view(magic, 8) == "HLRCBIN6";
+        bool v5 = v6 || std::string_view(magic, 8) == "HLRCBIN5";
         bool v4 = v5 || std::string_view(magic, 8) == "HLRCBIN4";
         if (v4 || std::string_view(magic, 8) == "HLRCBIN3") {
-            h.version = v5 ? 5 : v4 ? 4 : 3;
-            if (word() != (v5   ? 156u
+            h.version = v6 ? 6 : v5 ? 5 : v4 ? 4 : 3;
+            if (word() != (v6   ? 208u
+                           : v5 ? 156u
                            : v4 ? 136u
                                 : 96u) ||
                 word() != 0x01020304 || word() != 256 || word() != 32)
@@ -384,6 +416,27 @@ struct ModelHeader {
                 h.opt.step |= uint64_t(word()) << 32;
                 h.opt.decay = real();
             }
+            if (v6) {
+                auto flags = word();
+                if (flags > 7)
+                    fail();
+                a.symmetric = flags & 1;
+                a.overlap = flags & 2;
+                a.learn_decay = flags & 4;
+                a.anchor_tau = real();
+                a.context_gain = real();
+                a.fast = integer();
+                auto &t = h.training;
+                t.clip = real();
+                t.warmup = integer();
+                t.warmed = integer();
+                t.patience = integer();
+                t.stale = integer();
+                if (!in.read(reinterpret_cast<char *>(&t.best), 8))
+                    fail();
+                t.dataset = word();
+                t.dataset |= uint64_t(word()) << 32;
+            }
             if (n != h.count())
                 fail();
         } else if (std::string_view(magic, 6) == "HLRC2 ") {
@@ -423,6 +476,13 @@ struct ModelHeader {
                   << " max_iters=" << a.hi << " tol=" << a.tol << " beta=" << a.beta
                   << " multi=" << a.multi << " static=" << a.static_keys << " carry=" << a.carry
                   << " half=" << a.half << " log=" << a.log;
+        if (version >= 6)
+            std::cout << " symmetric=" << a.symmetric << " anchor_tau=" << a.anchor_tau
+                      << " context_gain=" << a.context_gain << " overlap=" << a.overlap
+                      << " fast_channels=" << a.fast << " learn_decay=" << a.learn_decay
+                      << " clip_norm=" << training.clip << " warmup=" << training.warmed << "/"
+                      << training.warmup << " early_patience=" << training.patience
+                      << " early_stale=" << training.stale << " minimum_val_loss=" << training.best;
         if (version >= 3)
             std::cout << " parallel=" << a.parallel << " threads=" << a.threads
                       << " batch_size=" << batch << " lr=" << lr << " trained_epochs=" << epochs;
@@ -635,14 +695,19 @@ struct Model : Tape {
     int d;
     size_t iterations = 0;
     V decay;
+    Training training;
     std::deque<Param> p;
     Model(Config cfg, std::mt19937 &rng, Optimizer optimizer = {}) : c(cfg), d(c.d), opt(optimizer) {
         if (d < 1 || d > 2048 || c.anchors < 0 || c.levels < 0 || c.levels > 20 || c.lo < 1 ||
             c.hi < c.lo || c.hi > 512 || !(c.tol >= 0) || !(c.beta >= 0 && c.beta <= 1))
             throw std::invalid_argument("model dimensions");
+        c.check_memory();
         decay.assign(d, .85f);
         for (int j = 0; j < d && c.multi; ++j)
             decay[j] = std::exp(-1 / std::exp(std::log(4.) + std::log(16384.) * j / std::max(1, d - 1)));
+        // Reserve fast channels for local byte order, keeping long time scales.
+        for (int j = 0; j < c.fast; ++j)
+            decay[j] = .1f + .5f * float(j) / std::max(1, c.fast - 1);
         for (int i = 0; i < 2; ++i)
             p.emplace_back(256 * d, rng, .08f);
         int count = c.kind == "hlrc"          ? 2
@@ -656,29 +721,90 @@ struct Model : Tape {
             p.emplace_back(d * d, rng, .6f / std::sqrt(float(d)));
         if (c.kind == "hlrc")
             p.emplace_back(d, rng, 0);
+        if (c.kind == "hlrc" && c.learn_decay) {
+            p.emplace_back(d, rng, 0);
+            for (int j = 0; j < d; ++j)
+                p[5].w[j] = std::log(decay[j] / (1 - decay[j]));
+        }
         update(0);
+    }
+    void refresh_decay() {
+        if (c.kind == "hlrc" && c.learn_decay)
+            for (int j = 0; j < d; ++j)
+                decay[j] = 1.f / (1.f + std::exp(-p[5].w[j]));
     }
     Optimizer opt;
     Sampling sampling;
     bool diagnostics = false;
     std::vector<double> grad_sq;
     size_t batches = 0, saturated = 0, activations = 0, positions = 0, total_steps = 0;
+    size_t replaced = 0, converged = 0, clipped = 0;
+    double residual = 0;
+    bool measuring = false;
+    std::array<double, 16> phase_loss{};
+    std::array<size_t, 16> phase_count{};
     void begin_stats() {
+        replaced = converged = clipped = 0;
+        residual = 0;
+        phase_loss.fill(0);
+        phase_count.fill(0);
         grad_sq.assign(p.size(), 0);
         batches = saturated = activations = positions = total_steps = 0;
     }
     std::string stats() const {
         std::ostringstream s;
-        s << std::setprecision(4) << " grad_norm=[";
-        for (size_t i = 0; i < grad_sq.size(); ++i)
-            s << (i ? "," : "") << std::sqrt(grad_sq[i] / std::max<size_t>(1, batches));
-        s << "]";
+        s << std::setprecision(4);
+        if (batches) {
+            s << " grad_norm=[";
+            for (size_t i = 0; i < grad_sq.size(); ++i)
+                s << (i ? "," : "") << std::sqrt(grad_sq[i] / std::max<size_t>(1, batches));
+            s << "]";
+        }
         if (activations)
             s << " L3_sat=" << 100. * saturated / activations
               << "% iters=" << double(total_steps) / positions;
+        if (positions)
+            s << " L3_residual=" << residual / positions
+              << " L3_converged=" << 100. * converged / positions << "% anchor_replacements=" << replaced
+              << " clipped=" << clipped;
         return s.str();
     }
+    std::string phase_stats() const {
+        std::ostringstream s;
+        s << std::setprecision(4) << " loss_mod16=[";
+        for (size_t j = 0; j < 16; ++j) {
+            if (j)
+                s << ",";
+            if (phase_count[j])
+                s << phase_loss[j] / phase_count[j];
+            else
+                s << "-";
+        }
+        return s.str() + "]";
+    }
+    float last_lr = 0;
     void update(float lr, size_t tokens = 0) {
+        if (tokens) {
+            last_lr = lr = training.rate(lr);
+            if (training.warmed < training.warmup)
+                ++training.warmed;
+            if (training.clip > 0) {
+                double sq = 0;
+                for (auto &v : p)
+                    for (float z : v.g)
+                        sq += double(z) * z;
+                double norm = std::sqrt(sq) / tokens;
+                if (!std::isfinite(norm))
+                    throw std::runtime_error("nonfinite gradient");
+                if (norm > training.clip) {
+                    float scale = training.clip / norm;
+                    for (auto &v : p)
+                        for (float &z : v.g)
+                            z *= scale;
+                    ++clipped;
+                }
+            }
+        }
         if (tokens && opt.method != Optimizer::SGD && ++opt.step == 0)
             throw std::overflow_error("optimizer step overflow");
         if (tokens && diagnostics)
@@ -713,7 +839,7 @@ struct Model : Tape {
                             m = .9f * m + .1f * grad;
                             r = .999f * r + .001f * grad * grad;
                             change = lr * (m / corr1) / (std::sqrt(r / corr2) + 1e-8);
-                            if (opt.method == Optimizer::AdamW && !(c.kind == "hlrc" && k == 4))
+                            if (opt.method == Optimizer::AdamW && !(c.kind == "hlrc" && k >= 4))
                                 change += lr * opt.decay * v.w[j];
                         }
                         if (!std::isfinite(m) || (opt.buffers() == 2 && !std::isfinite(v.second[j])))
@@ -745,6 +871,7 @@ struct Model : Tape {
                 for (float &w : p[2].w)
                     w *= .98f / bound;
         }
+        refresh_decay();
         for (auto &v : p)
             v.refresh(c);
     }
@@ -759,6 +886,10 @@ struct Model : Tape {
             for (int t = int(states.size()) - 1; t >= 0; --t)
                 for (int j = 0; j < d; ++j) {
                     float grad = g(states[t])[j];
+                    if (c.learn_decay) {
+                        float previous = t ? x(states[t - 1])[j] : initial[j];
+                        p[5].g[j] += grad * (previous - x(inputs[t])[j]) * decay[j] * (1 - decay[j]);
+                    }
                     g(inputs[t])[j] += (1 - decay[j]) * grad;
                     if (t)
                         g(states[t - 1])[j] += decay[j] * grad;
@@ -856,12 +987,12 @@ struct Model : Tape {
         });
         return out;
     }
-    void refine(IDs &y, int step) {
+    void refine(IDs &y, int step, int offset = 0) {
         if (!step)
             return;
         // Each destination has one distinct predecessor at this resolution.
         IDs src, old, out;
-        for (int t = step; t < int(y.size()); t += 2 * step) {
+        for (int t = step + offset; t < int(y.size()); t += 2 * step) {
             src.push_back(y[t - step]);
             old.push_back(y[t]);
             y[t] = allocate(d);
@@ -890,9 +1021,61 @@ struct Model : Tape {
                 dense_backward(p[3], x(src[i]).data(), grad.data(), g(src[i]).data(), d, d);
             }
         });
-        refine(y, step / 2);
+        refine(y, step / 2, offset);
+    }
+    using Bank = std::vector<std::pair<float, int>>;
+    int mix(int a, int current, int previous, Bank &bank) {
+        const V &prev = x(previous);
+        if (c.anchors) {
+            V diff = x(a);
+            for (int j = 0; j < d; ++j)
+                diff[j] -= prev[j];
+            float denom = norm(prev) + (c.symmetric ? norm(x(a)) : 0.f);
+            float score = norm(diff) / (denom + 1e-6f);
+            if (c.static_keys && int(bank.size()) == c.anchors)
+                bank.pop_back();
+            if (!c.static_keys && c.anchor_tau > 0) {
+                float age = std::exp(-1.f / c.anchor_tau);
+                for (auto &entry : bank)
+                    entry.first *= age;
+            }
+            bool accept = true;
+            if (int(bank.size()) == c.anchors) {
+                auto low = std::min_element(bank.begin(), bank.end());
+                if (score < low->first)
+                    accept = false;
+                else {
+                    bank.erase(low);
+                    if (measuring)
+                        ++replaced;
+                }
+            }
+            if (accept) {
+                int key = c.context_gain ? add(a, previous, 1, c.context_gain) : a;
+                bank.emplace_back(score, key);
+            }
+        }
+        IDs keys;
+        for (auto k : bank)
+            keys.push_back(k.second);
+        int h = add(current, a, 1, .5f);
+        // Same derivative as addition. FP16 uses straight-through rounding.
+        if (c.log)
+            for (int j = 0; j < d; ++j) {
+                float u = x(current)[j], v = .5f * x(a)[j];
+#ifdef __FLT16_MANT_DIG__
+                if (c.half)
+                    x(h)[j] = Signed<_Float16>(u).plus(Signed<_Float16>(v));
+                else
+#endif
+                    x(h)[j] = Signed<float>(u).plus(Signed<float>(v));
+            }
+        if (!keys.empty())
+            h = add(h, attend(a, keys, keys, true));
+        return h;
     }
     IDs full(const IDs &input, State &state) {
+        int initial = put(state.h);
         auto states = recurrence(input, state.h);
         std::vector<std::pair<float, int>> bank;
         for (auto &k : state.keys)
@@ -901,35 +1084,8 @@ struct Model : Tape {
         IDs y;
         for (size_t t = 0; t < input.size(); ++t) {
             int a = input[t];
-            const V &prev = t ? x(states[t - 1]) : state.h;
-            V diff = x(a);
-            for (int j = 0; j < d; ++j)
-                diff[j] -= prev[j];
-            float score = norm(diff) / (norm(prev) + 1e-6f);
-            if (c.anchors) {
-                if (c.static_keys && int(bank.size()) == c.anchors)
-                    bank.pop_back();
-                bank.emplace_back(score, a);
-                if (!c.static_keys && int(bank.size()) > c.anchors)
-                    bank.erase(std::min_element(bank.begin(), bank.end()));
-            }
-            IDs keys;
-            for (auto k : bank)
-                keys.push_back(k.second);
-            int h = add(states[t], a, 1, .5f);
-            // Same derivative as addition. FP16 uses straight-through rounding.
-            if (c.log)
-                for (int j = 0; j < d; ++j) {
-                    float u = x(states[t])[j], v = .5f * x(a)[j];
-#ifdef __FLT16_MANT_DIG__
-                    if (c.half)
-                        x(h)[j] = Signed<_Float16>(u).plus(Signed<_Float16>(v));
-                    else
-#endif
-                        x(h)[j] = Signed<float>(u).plus(Signed<float>(v));
-                }
-            if (!keys.empty())
-                h = add(h, attend(a, keys, keys, true));
+            int prev = t ? states[t - 1] : initial;
+            int h = mix(a, states[t], prev, bank);
             y.push_back(h);
         }
         state.h = x(states.back());
@@ -938,8 +1094,18 @@ struct Model : Tape {
             state.keys.emplace_back(k.first, x(k.second));
         if (c.hi)
             y = solve_block(y, bias);
-        if (c.levels)
-            refine(y, 1 << (c.levels - 1));
+        if (c.levels) {
+            int step = 1 << (c.levels - 1);
+            IDs shifted;
+            if (c.overlap)
+                shifted = y;
+            refine(y, step);
+            if (c.overlap) {
+                refine(shifted, step, 1);
+                for (size_t t = 2; t < y.size(); ++t)
+                    y[t] = add(y[t], shifted[t], .5f, .5f);
+            }
+        }
         return y;
     }
     IDs control(const IDs &input, State &state) {
@@ -989,7 +1155,12 @@ struct Model : Tape {
             double sum = 0;
             for (int i = 0; i < 256; ++i)
                 sum += (g(u)[i] = std::exp(x(u)[i] - m));
-            loss += m - x(u)[target] + std::log(sum);
+            double ce = m - x(u)[target] + std::log(sum);
+            loss += ce;
+            if (measuring) {
+                phase_loss[t % 16] += ce;
+                ++phase_count[t % 16];
+            }
             for (float &z : g(u))
                 z /= sum;
             g(u)[target] -= 1;
@@ -1004,7 +1175,8 @@ struct Model : Tape {
                  hlrc::Progress *progress = nullptr) {
         if (data.size() < 2 || len < 1 || batch < 1)
             throw std::invalid_argument("epoch dimensions");
-        if (train && diagnostics)
+        measuring = diagnostics;
+        if (measuring)
             begin_stats();
         State state(d);
         double loss = 0;
@@ -1014,10 +1186,20 @@ struct Model : Tape {
                 state = State(d);
             auto chunk = data.substr(i, size_t(len) + 1);
             loss += block(chunk, state, train);
-            if (train && diagnostics && c.kind == "hlrc") {
+            if (measuring && c.kind == "hlrc" && c.hi) {
                 size_t stride = size_t(2 * c.hi + 1) * d;
                 positions += steps.size();
                 for (size_t t = 0; t < steps.size(); ++t) {
+                    const float *z = history.data() + t * stride + 2 * (steps[t] - 1) * d;
+                    double change = 0, base = 0;
+                    for (int j = 0; j < d; ++j) {
+                        double diff = z[j + 2 * d] - z[j];
+                        change += diff * diff;
+                        base += double(z[j]) * z[j];
+                    }
+                    double r = std::sqrt(change) / (std::sqrt(base) + 1e-8);
+                    residual += r;
+                    converged += r < c.tol;
                     total_steps += steps[t];
                     activations += size_t(steps[t]) * d;
                     for (int i = 0; i < steps[t]; ++i)
@@ -1035,13 +1217,115 @@ struct Model : Tape {
                 progress->report(done, loss / done);
             }
         }
+        measuring = false;
         return loss / (data.size() - 1);
     }
+    // Streaming inclusive prefix scan. Keep the same merge order as scan(), including
+    // its initial-state leaf and binary reduction tree, to avoid changing sampling.
+    struct DecodeCache {
+        State state;
+        int pos = 0;
+        std::vector<V> tree, prefix, grid[2];
+        explicit DecodeCache(int d) : state(d) {}
+    };
+    V incremental(uint8_t byte, int len, DecodeCache &cache) {
+        if (cache.pos == len) {
+            cache.pos = 0;
+            if (!c.carry)
+                cache.state = State(d);
+            cache.grid[0].clear();
+            cache.grid[1].clear();
+        }
+        int t = cache.pos++;
+        auto &state = cache.state;
+        reset();
+        int a = row(p[0], byte, d), previous = put(state.h);
+        V b(d), factor = decay;
+        for (int j = 0; j < d; ++j) {
+            b[j] = (1 - decay[j]) * x(a)[j];
+            if (!c.parallel || !t)
+                b[j] += decay[j] * state.h[j];
+        }
+        if (c.parallel) {
+            int level = 0, n = t + 1;
+            while (!(n & 1)) {
+                for (int j = 0; j < d; ++j) {
+                    b[j] += factor[j] * cache.tree[level][j];
+                    factor[j] *= factor[j];
+                }
+                ++level;
+                n >>= 1;
+            }
+            if (int(cache.tree.size()) <= level) {
+                cache.tree.resize(level + 1);
+                cache.prefix.resize(level + 1);
+            }
+            cache.tree[level] = b;
+            if (n > 1) {
+                int k = level + 1;
+                for (int rest = n - 1; !(rest & 2); rest >>= 1)
+                    ++k;
+                for (int j = 0; j < d; ++j)
+                    b[j] += factor[j] * cache.prefix[k][j];
+            }
+            cache.prefix[level] = b;
+        }
+        state.h = b;
+        Bank bank;
+        for (auto &k : state.keys)
+            bank.emplace_back(k.first, put(k.second));
+        int h = mix(a, put(b), previous, bank);
+        state.keys.clear();
+        for (auto k : bank)
+            state.keys.emplace_back(k.first, x(k.second));
+        int z = solve_block({h}, row(p[4], 0, d)).front();
+        V result = x(z);
+        if (c.levels) {
+            auto grid_step = [&](int offset) {
+                auto &grid = cache.grid[offset];
+                int local = t - offset;
+                V val = x(z);
+                if (local > 0) {
+                    int stride = local & -local;
+                    if (stride < (1 << c.levels)) {
+                        const V &src = grid[t - stride];
+                        for (int j = 0; j < d; ++j)
+                            val[j] = (1 - c.beta) * val[j] +
+                                     c.beta * std::tanh(dot(&p[3].cache[j * d], src.data(), d));
+                    }
+                }
+                grid.push_back(val);
+                return val;
+            };
+            result = grid_step(0);
+            if (c.overlap) {
+                auto shifted = grid_step(1);
+                if (t >= 2)
+                    for (int j = 0; j < d; ++j)
+                        result[j] = .5f * result[j] + .5f * shifted[j];
+            }
+        }
+        return x(linear(p[1], put(result)));
+    }
+    bool use_cache = true;
     std::string generate(std::string prompt, int len, int count, std::mt19937 &rng) {
         if (len < 1)
             throw std::invalid_argument("context length");
         State state(d);
         std::string context = prompt.empty() ? std::string(1, '\0') : prompt;
+        if (c.kind == "hlrc" && use_cache && count > 0) {
+            DecodeCache cache(d);
+            V logits;
+            for (unsigned char byte : context)
+                logits = incremental(byte, len, cache);
+            for (int i = 0; i < count; ++i) {
+                auto byte = uint8_t(sampling.sample(logits, rng));
+                prompt += char(byte);
+                if (i + 1 < count)
+                    logits = incremental(byte, len, cache);
+            }
+            return prompt;
+        }
         size_t start = 0;
         for (int i = 0; i < count; ++i) {
             while (context.size() - start > size_t(len)) {
@@ -1066,7 +1350,10 @@ struct Model : Tape {
             if (h.length != len || a.kind != c.kind || a.d != d || a.anchors != c.anchors ||
                 a.levels != c.levels || a.lo != c.lo || a.hi != c.hi || a.tol != c.tol ||
                 a.beta != c.beta || a.multi != c.multi || a.static_keys != c.static_keys ||
-                a.carry != c.carry || a.half != c.half || a.log != c.log)
+                a.carry != c.carry || a.half != c.half || a.log != c.log || a.fast != c.fast ||
+                a.overlap != c.overlap || a.learn_decay != c.learn_decay ||
+                a.context_gain != c.context_gain || a.symmetric != c.symmetric ||
+                a.anchor_tau != c.anchor_tau)
                 throw std::runtime_error("incompatible weights/config");
             auto tmp = p;
             for (auto &v : tmp) {
@@ -1092,12 +1379,14 @@ struct Model : Tape {
                 throw std::runtime_error("trailing weights");
             p.swap(tmp);
             opt = h.opt;
+            training = h.training;
+            refresh_decay();
             for (auto &v : p)
                 v.refresh(c);
         } else {
             std::ofstream f(path, std::ios::binary);
             f.exceptions(std::ios::badbit | std::ios::failbit);
-            ModelHeader{c, len, batch, lr, epochs, schedule, opt}.write(f);
+            ModelHeader{c, len, batch, lr, epochs, schedule, opt, training}.write(f);
             for (auto &v : p)
                 f.write(reinterpret_cast<char *>(v.w.data()), v.w.size() * sizeof(float));
             for (auto &v : p)
@@ -1126,6 +1415,10 @@ inline int run(int argc, char **argv) {
     Sampling sampling;
     Optimizer opt;
     bool diagnostics = false, ablate = false, eval_only = false;
+    std::string best_path;
+    Training training;
+    bool save_best = false, stop = false, baseline = false, use_cache = true;
+    int stop_after = 10;
     std::string validation_path;
     double validation_split = 0.10;
     bool compare = false, explicit_path = false, info = false;
@@ -1149,7 +1442,35 @@ inline int run(int argc, char **argv) {
                 throw std::invalid_argument(k);
         };
         options.insert(k);
-        if (k == "--evaluate")
+        if (k == "--symmetric")
+            c.symmetric = true;
+        else if (k == "--overlap")
+            c.overlap = true;
+        else if (k == "--learn-decay")
+            c.learn_decay = true;
+        else if (k == "--anchor-tau")
+            numeric(c.anchor_tau);
+        else if (k == "--context-gain")
+            numeric(c.context_gain);
+        else if (k == "--fast-channels")
+            numeric(c.fast);
+        else if (k == "--save-best")
+            save_best = true;
+        else if (k == "--best-weights")
+            best_path = value();
+        else if (k == "--clip-norm")
+            numeric(training.clip);
+        else if (k == "--warmup-steps")
+            numeric(training.warmup);
+        else if (k == "--early-stopping")
+            stop = true;
+        else if (k == "--early-stopping-patience")
+            numeric(stop_after);
+        else if (k == "--ngrams")
+            baseline = true;
+        else if (k == "--no-cache")
+            use_cache = false;
+        else if (k == "--evaluate")
             eval_only = true;
         else if (k == "--optimizer")
             opt.select(value());
@@ -1315,6 +1636,23 @@ inline int run(int argc, char **argv) {
             schedule.delta == old.delta && schedule.factor == old.factor &&
             schedule.floor == old.floor && cfg.lr == h.lr)
             schedule = old;
+        check("--symmetric", c.symmetric, saved.symmetric);
+        check("--overlap", c.overlap, saved.overlap);
+        check("--learn-decay", c.learn_decay, saved.learn_decay);
+        check("--fast-channels", c.fast, saved.fast);
+        check("--anchor-tau", c.anchor_tau, saved.anchor_tau);
+        check("--context-gain", c.context_gain, saved.context_gain);
+        if (!options.count("--clip-norm"))
+            training.clip = h.training.clip;
+        if (!options.count("--warmup-steps"))
+            training.warmup = h.training.warmup;
+        if (!changed && training.warmup == h.training.warmup)
+            training.warmed = h.training.warmed;
+        if (stop && !options.count("--early-stopping-patience") && h.training.patience)
+            stop_after = h.training.patience;
+        training.stale = h.training.stale;
+        training.dataset = h.training.dataset;
+        training.best = h.training.best;
         previous = h.epochs;
         if (previous > UINT64_MAX - uint64_t(cfg.epochs))
             throw std::invalid_argument("epoch overflow");
@@ -1328,6 +1666,10 @@ inline int run(int argc, char **argv) {
             throw std::invalid_argument("evaluate requires weights and no epochs");
         cfg.epochs = 0;
     }
+    if (stop_after < 1)
+        throw std::invalid_argument("early-stopping-patience must be positive");
+    training.patience = stop ? stop_after : 0;
+    training.validate();
     bool inference = cfg.load_weights && !cfg.epochs && !eval_only;
     if (!c.log && c.half)
         throw std::invalid_argument("--half requires log arithmetic");
@@ -1337,7 +1679,7 @@ inline int run(int argc, char **argv) {
 #ifdef _OPENMP
     omp_set_num_threads(c.threads);
 #endif
-    bool separate_eval = eval_only && !validation_path.empty();
+    bool separate_eval = eval_only && !validation_path.empty() && !baseline;
     auto data = (inference || separate_eval) ? std::string{} : hlrc::read_file_bytes(cfg.corpus_path);
     if (!inference && !separate_eval && data.size() < (compare ? 20u : 2u))
         throw std::invalid_argument("missing or short corpus");
@@ -1377,11 +1719,31 @@ inline int run(int argc, char **argv) {
         throw std::invalid_argument("--ablate requires HLRC training with validation");
     if (compare && validation.empty())
         throw std::invalid_argument("compare requires validation data");
+    if ((stop || save_best) && validation.empty()) {
+        std::cerr << "No validation data. Skipping best weights and early stopping.\n";
+        stop = save_best = false;
+        training.patience = 0;
+    }
+    if (baseline) {
+        if (validation.empty() || split < 2)
+            throw std::invalid_argument("ngrams require train and validation data");
+        ngrams(all.substr(0, split), validation);
+    }
+    if (!compare && !inference && !eval_only && (stop || save_best || training.best >= 0) &&
+        !validation.empty()) {
+        if (!schedule.enabled)
+            schedule.bind(validation);
+        if (training.dataset != schedule.dataset) {
+            training.stale = 0;
+            training.best = -1;
+        }
+    }
     for (auto kind : kinds) {
         c.kind = kind;
         std::mt19937 rng(42);
         Model model(c, rng, opt);
         model.diagnostics = diagnostics;
+        model.use_cache = use_cache;
         model.sampling = sampling;
         std::string path = explicit_path ? cfg.weights_path : kind + "_v2.bin";
         if (!compare && !inference && !eval_only && std::filesystem::exists(path) &&
@@ -1401,6 +1763,23 @@ inline int run(int argc, char **argv) {
         }
         model.opt.tight = opt.tight;
         model.opt.decay = opt.decay;
+        model.training = training;
+        std::filesystem::path best = best_path;
+        if (save_best) {
+            namespace fs = std::filesystem;
+            fs::path last(path);
+            if (best.empty())
+                best = last.parent_path() / (last.stem().string() + "_best.bin");
+            for (const fs::path &other : {last, fs::path(cfg.corpus_path), fs::path(validation_path)}) {
+                if (other.empty())
+                    continue;
+                if (fs::weakly_canonical(fs::absolute(best)) ==
+                        fs::weakly_canonical(fs::absolute(other)) ||
+                    (fs::exists(best) && fs::exists(other) && fs::equivalent(best, other)))
+                    throw std::invalid_argument("best weights must have a separate path");
+            }
+        }
+        int completed = 0;
         double seconds = 0;
         auto evaluate = [&]() {
             hlrc::Progress progress(kind + " validation", validation.size() - 1, false);
@@ -1413,24 +1792,41 @@ inline int run(int argc, char **argv) {
             auto start = hlrc::Clock::now();
             double loss =
                 model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true, &progress);
+            ++completed;
             seconds += std::chrono::duration<double>(hlrc::Clock::now() - start).count();
             progress.clear();
             if (!compare) {
                 std::ostringstream row;
                 row << "epoch=" << ep + 1 << " loss=" << loss;
                 float next_lr = cfg.lr;
+                auto train_stats = diagnostics ? model.stats() : std::string{};
+                bool improved = false;
                 if (!validation.empty()) {
                     double val_loss = evaluate();
                     row << " val_loss=" << val_loss;
-                    next_lr = schedule.next(val_loss, cfg.lr);
+                    if (model.training.warmed >= model.training.warmup)
+                        next_lr = schedule.next(val_loss, cfg.lr);
+                    if (stop || save_best || model.training.best >= 0)
+                        improved = model.training.observe(val_loss, schedule.dataset);
+                    if (improved && save_best)
+                        model.weights(best.string(), cfg.seq_len, false, cfg.batch_size, next_lr,
+                                      previous + completed, schedule);
                 }
-                row << " lr=" << cfg.lr;
+                row << " lr=" << model.last_lr;
                 if (next_lr != cfg.lr)
                     row << " next_lr=" << next_lr;
                 if (diagnostics)
-                    row << model.stats();
+                    row << train_stats << (validation.empty() ? " train" : " val") << "_"
+                        << model.phase_stats().substr(1);
+                if (improved && save_best)
+                    row << " best_saved";
+                bool halt = stop && model.training.stale >= stop_after;
+                if (halt)
+                    row << " early_stop";
                 cfg.lr = next_lr;
                 std::cout << row.str() << std::endl;
+                if (halt)
+                    break;
             }
         }
         size_t params = 0;
@@ -1438,13 +1834,16 @@ inline int run(int argc, char **argv) {
             params += v.w.size();
         std::ostringstream summary;
         summary << kind << " params=" << params << " buffer_bytes=" << model.capacity_bytes()
-                << " train_Bps=" << double(split ? split - 1 : 0) * cfg.epochs / std::max(seconds, 1e-9);
+                << " train_Bps=" << double(split ? split - 1 : 0) * completed / std::max(seconds, 1e-9);
         if (compare) {
             double loss = evaluate();
-            std::cout << summary.str() << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
+            std::cout << summary.str() << " val_loss=" << loss
+                      << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
         } else {
             if (eval_only) {
                 double loss = evaluate();
+                if (diagnostics)
+                    std::cout << model.stats() << model.phase_stats() << std::endl;
                 std::cout << "val_loss=" << loss << " bits_per_byte=" << loss / std::log(2.)
                           << " perplexity=" << std::exp(loss) << std::endl;
             }
@@ -1495,7 +1894,7 @@ inline int run(int argc, char **argv) {
             if (eval_only)
                 continue;
             if (cfg.epochs)
-                model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + cfg.epochs,
+                model.weights(path, cfg.seq_len, false, cfg.batch_size, cfg.lr, previous + completed,
                               schedule);
             if (sampling.seed >= 0)
                 rng.seed(sampling.seed);

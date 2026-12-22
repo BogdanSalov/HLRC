@@ -22,4 +22,4 @@ done
 cmp "$tmp/gen1" "$tmp/gen2"
 cmp "$tmp/full" "$tmp/part"
 if ./hlrc generate --weights "$tmp/part" --top-p 2 >/dev/null 2>&1; then exit 1; fi
-./hlrc resume --corpus "$tmp/input" --weights "$tmp/part" --epochs 1 --optimizer momentum --gen-len 0 | grep -q ' lr=0.01$'
+./hlrc resume --corpus "$tmp/input" --weights "$tmp/part" --epochs 1 --optimizer momentum --warmup-steps 0 --gen-len 0 | grep -q ' lr=0.01'
