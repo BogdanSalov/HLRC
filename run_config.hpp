@@ -19,7 +19,8 @@ inline std::string trim(const std::string &s) {
     return s.substr(start, s.find_last_not_of(" \t\r") - start + 1);
 }
 
-inline const Keys commands{"train", "resume", "generate", "info", "compare", "evaluate", "quantize"};
+inline const Keys commands{"train",   "resume",   "generate", "info",
+                           "compare", "evaluate", "quantize", "experiment"};
 
 inline Options read(const std::filesystem::path &path, const std::string &command) {
     std::ifstream file(path);
@@ -47,7 +48,8 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
             if (line.back() != ']')
                 error("invalid section");
             section = trim(line.substr(1, line.size() - 2));
-            if (!commands.count(section) && section != "common" && section != "training")
+            if (!commands.count(section) && section != "common" && section != "training" &&
+                section != "architecture")
                 error("unknown section " + section);
             if (!sections.emplace(section, Options{}).second)
                 error("duplicate section " + section);
@@ -83,21 +85,28 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
     if (!sections.count(command))
         throw std::invalid_argument("missing section [" + command + "]");
     Options result{{"mode", command}};
+    bool experiment = command == "experiment";
     for (const auto &[key, value] : sections["common"]) {
         if (key == "weights") {
-            if (command != "compare")
+            if (!experiment && command != "compare")
                 result[key] = value;
         } else if (key == "corpus" || key == "validation-file" || key == "validation-split") {
             if (command != "quantize" && command != "generate" && command != "info")
                 result[key] = value;
         } else if (key == "prompt" || key == "gen-len") {
-            if (command != "quantize" && command != "info" && command != "compare" &&
+            if (!experiment && command != "quantize" && command != "info" && command != "compare" &&
                 command != "evaluate")
                 result[key] = value;
         } else
             throw std::invalid_argument("invalid [common] key " + key);
     }
-    if (command == "train" || command == "compare")
+    if (command == "train" || command == "compare" || experiment)
+        for (const auto &[key, value] : sections["architecture"]) {
+            if (!modern::research::option(key))
+                throw std::invalid_argument("unknown architecture option " + key);
+            result[key] = value;
+        }
+    if (command == "train" || command == "compare" || experiment)
         for (const auto &[key, value] : sections["training"])
             result[key] = value;
     for (const auto &[key, value] : sections[command])
@@ -124,7 +133,8 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     Options opts = read(optsPath, command);
     const auto mode = opts["mode"];
     opts.erase("mode");
-    const bool train = mode == "train", resume = mode == "resume", compare = mode == "compare";
+    const bool experiment = mode == "experiment", train = mode == "train", resume = mode == "resume",
+               compare = mode == "compare" || experiment;
     const bool eval = mode == "evaluate", quantize = mode == "quantize";
     const bool generate = mode == "generate", info = mode == "info";
     if (!train && !resume && !generate && !compare && !info && !eval && !quantize)
@@ -135,6 +145,15 @@ inline std::vector<std::string> expand(int argc, char **argv) {
                      "reset",       "single-scale", "static",         "symmetric", "overlap",
                      "learn-decay", "save-best",    "early-stopping", "no-cache",  "ngrams"};
     Keys allowed;
+    if (experiment)
+        allowed.insert({"seeds", "suite", "gen-len", "diagnostics", "lr-scheduler", "lr-patience",
+                        "lr-factor", "lr-min-delta", "min-lr"});
+    if (!info && !quantize) {
+        auto &n = modern::research::names;
+        allowed.insert(n.begin(), n.begin() + 7);
+        for (auto name : modern::research::settings)
+            allowed.insert(name);
+    }
     if (!info)
         allowed.insert("weight-type");
     if (quantize)
@@ -160,7 +179,7 @@ inline std::vector<std::string> expand(int argc, char **argv) {
                         "lr", "batch-size", "threads"});
         allowed.insert({"half", "no-log", "serial", "reset", "single-scale", "static", "symmetric",
                         "overlap", "learn-decay", "anchor-tau", "context-gain", "fast-channels"});
-        if (compare) {
+        if (compare && !experiment) {
             allowed.erase("diagnostics");
             allowed.erase("ablate");
         }
@@ -196,6 +215,12 @@ inline std::vector<std::string> expand(int argc, char **argv) {
             math_override = true;
             for (auto name : {"math", "half", "no-log"})
                 opts.erase(name);
+        }
+        if (std::find(modern::research::names.begin(), modern::research::names.begin() + 7, key) !=
+                modern::research::names.begin() + 7 &&
+            (i + 1 == argc || std::string(argv[i + 1]).find("--") == 0)) {
+            opts[key] = "true";
+            continue;
         }
         if (flags.count(key))
             opts[key] = "true";
@@ -238,7 +263,7 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     if (resume || generate || eval || quantize)
         args.push_back("--load-weights");
     if (compare)
-        args.push_back("--compare");
+        args.push_back(experiment ? "--experiment" : "--compare");
     if (info)
         args.push_back("--info");
     for (const auto &[key, value] : opts) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "architecture/options.hpp"
 #include "quantization.hpp"
 #include "training.hpp"
 #include <cstring>
@@ -232,6 +233,7 @@ inline float round_operand(float x, Math mode) {
 }
 
 struct Config {
+    research::Options arch;
     int d = 32, anchors = 4, levels = 4, lo = 2, hi = 16, threads = 4;
     float tol = 1e-4f, beta = .5f;
     bool parallel = true, carry = true, multi = true, static_keys = false;
@@ -247,6 +249,7 @@ struct Config {
         return reduced() || symmetric || overlap || learn_decay || anchor_tau || context_gain || fast;
     }
     void check_memory() const {
+        arch.validate(d);
         if (!std::isfinite(anchor_tau) || anchor_tau < 0 || !(context_gain >= 0 && context_gain <= 1) ||
             fast < 0 || fast > d)
             throw std::invalid_argument("invalid anchor-tau, context-gain or fast-channels");
@@ -341,11 +344,17 @@ struct ModelHeader {
         auto word = [&](uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         auto real = [&](float v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
-        bool v7 = compact || config.weight_bits != 32;
+        bool v8 = config.arch.mask != 0;
+        bool v7 = v8 || compact || config.weight_bits != 32;
         bool v6 = v7 || config.upgraded() || training.active();
         bool extended = v6 || opt.method != Optimizer::SGD || opt.tight;
-        out.write(v7 ? "HLRCBIN7" : v6 ? "HLRCBIN6" : extended ? "HLRCBIN5" : "HLRCBIN4", 8);
-        word(v7 ? 212 : v6 ? 208 : extended ? 156 : 136);
+        out.write(v8         ? "HLRCBIN8"
+                  : v7       ? "HLRCBIN7"
+                  : v6       ? "HLRCBIN6"
+                  : extended ? "HLRCBIN5"
+                             : "HLRCBIN4",
+                  8);
+        word(v8 ? 252 : v7 ? 212 : v6 ? 208 : extended ? 156 : 136);
         word(0x01020304);
         word(256);
         word(config.weight_bits);
@@ -399,6 +408,8 @@ struct ModelHeader {
                 word(uint32_t(training.dataset >> 32));
                 if (v7)
                     word(compact);
+                if (v8)
+                    config.arch.write(word, real);
             }
         }
     }
@@ -428,13 +439,15 @@ struct ModelHeader {
         char magic[8];
         if (!in.read(magic, 8))
             fail();
-        bool v7 = std::string_view(magic, 8) == "HLRCBIN7";
+        bool v8 = std::string_view(magic, 8) == "HLRCBIN8";
+        bool v7 = v8 || std::string_view(magic, 8) == "HLRCBIN7";
         bool v6 = v7 || std::string_view(magic, 8) == "HLRCBIN6";
         bool v5 = v6 || std::string_view(magic, 8) == "HLRCBIN5";
         bool v4 = v5 || std::string_view(magic, 8) == "HLRCBIN4";
         if (v4 || std::string_view(magic, 8) == "HLRCBIN3") {
-            h.version = v7 ? 7 : v6 ? 6 : v5 ? 5 : v4 ? 4 : 3;
-            if (word() != (v7   ? 212u
+            h.version = v8 ? 8 : v7 ? 7 : v6 ? 6 : v5 ? 5 : v4 ? 4 : 3;
+            if (word() != (v8   ? 252u
+                           : v7 ? 212u
                            : v6 ? 208u
                            : v5 ? 156u
                            : v4 ? 136u
@@ -527,6 +540,8 @@ struct ModelHeader {
                     fail();
                 h.compact = flag;
             }
+            if (v8)
+                a.arch.read(integer, real);
             if (n != h.count())
                 fail();
         } else if (std::string_view(magic, 6) == "HLRC2 ") {
@@ -567,6 +582,14 @@ struct ModelHeader {
                   << " static=" << a.static_keys << " carry=" << a.carry
                   << " half=" << (a.math == Math::Log16) << " log=" << a.logarithmic()
                   << " math=" << math_name(a.kind == "hlrc" ? a.math : Math::FP32);
+        if (version >= 8)
+            std::cout << " architecture=" << a.arch.label()
+                      << " phase_channels=" << a.arch.phase_dim(a.d) << " error_decay=" << a.arch.rho
+                      << " error_gain=" << a.arch.error_gain << " transition_slots=" << a.arch.slots
+                      << " anchor_exploration=" << a.arch.exploration
+                      << " solver_history=" << a.arch.history << " second_order_gain=" << a.arch.gain
+                      << " boundary_threshold=" << a.arch.threshold
+                      << " hypothesis_dim=" << a.arch.width;
         if (version >= 6)
             std::cout << " symmetric=" << a.symmetric << " anchor_tau=" << a.anchor_tau
                       << " context_gain=" << a.context_gain << " overlap=" << a.overlap
@@ -782,24 +805,34 @@ struct Tape {
         return u;
     }
 };
+} // namespace modern
+#include "architecture/memory.hpp"
+namespace modern {
 struct State {
+    research::Memory memory;
     V h;
     std::vector<std::pair<float, V>> keys;
     explicit State(int d) : h(d) {}
 };
 
 struct Model : Tape {
+    research::Rotation rotation;
+    research::Counters counters;
+    std::vector<research::Mixing> mixing;
+    bool accelerated() const { return c.arch.on(research::Adaptive) || c.arch.on(research::Anderson); }
     Config c;
     int d;
     size_t iterations = 0;
     V decay;
     Training training;
     std::deque<Param> p;
-    Model(Config cfg, std::mt19937 &rng, Optimizer optimizer = {}) : c(cfg), d(c.d), opt(optimizer) {
+    Model(Config cfg, std::mt19937 &rng, Optimizer optimizer = {})
+        : rotation(0), c(cfg), d(c.d), opt(optimizer) {
         if (d < 1 || d > 2048 || c.anchors < 0 || c.levels < 0 || c.levels > 20 || c.lo < 1 ||
             c.hi < c.lo || c.hi > 512 || !(c.tol >= 0) || !(c.beta >= 0 && c.beta <= 1))
             throw std::invalid_argument("model dimensions");
         c.check_memory();
+        rotation = research::Rotation(c.arch.phase_dim(d));
         decay.assign(d, .85f);
         for (int j = 0; j < d && c.multi; ++j)
             decay[j] = std::exp(-1 / std::exp(std::log(4.) + std::log(16384.) * j / std::max(1, d - 1)));
@@ -842,6 +875,7 @@ struct Model : Tape {
     std::array<double, 16> phase_loss{};
     std::array<size_t, 16> phase_count{};
     void begin_stats() {
+        counters = {};
         replaced = converged = clipped = 0;
         residual = 0;
         phase_loss.fill(0);
@@ -865,7 +899,7 @@ struct Model : Tape {
             s << " L3_residual=" << residual / positions
               << " L3_converged=" << 100. * converged / positions << "% anchor_replacements=" << replaced
               << " clipped=" << clipped;
-        return s.str();
+        return s.str() + counters.show(c.arch, d);
     }
     std::string phase_stats() const {
         std::ostringstream s;
@@ -978,11 +1012,20 @@ struct Model : Tape {
         for (int a : inputs)
             data.push_back(x(a));
         IDs states;
-        for (auto &v : scan(data, decay, initial, c.parallel))
+        for (auto &v : scan(data, decay, initial, c.parallel)) {
+            if (!rotation.cs.empty())
+                rotation.step(states.empty() ? initial : x(states.back()), data[states.size()], decay,
+                              v);
             states.push_back(put(v));
+        }
         ops.emplace_back([=] {
-            for (int t = int(states.size()) - 1; t >= 0; --t)
-                for (int j = 0; j < d; ++j) {
+            for (int t = int(states.size()) - 1; t >= 0; --t) {
+                if (!rotation.cs.empty())
+                    rotation.backward(g(states[t]), x(inputs[t]), initial,
+                                      t ? &x(states[t - 1]) : nullptr, decay, g(inputs[t]),
+                                      t ? &g(states[t - 1]) : nullptr,
+                                      c.learn_decay ? &p[5].g : nullptr);
+                for (int j = 2 * rotation.cs.size(); j < d; ++j) {
                     float grad = g(states[t])[j];
                     if (c.learn_decay) {
                         float previous = t ? x(states[t - 1])[j] : initial[j];
@@ -992,6 +1035,7 @@ struct Model : Tape {
                     if (t)
                         g(states[t - 1])[j] += decay[j] * grad;
                 }
+            }
         });
         return states;
     }
@@ -1003,6 +1047,8 @@ struct Model : Tape {
         const int n = inputs.size();
         const size_t stride = size_t(2 * c.hi + 1) * d;
         history.resize(stride * n);
+        if (accelerated())
+            mixing.resize(n * c.hi);
         steps.resize(n);
         IDs outputs(n);
         for (auto &id : outputs)
@@ -1027,6 +1073,16 @@ struct Model : Tape {
                         next[j] = .65f * z[j] + .35f * v[j];
                         delta[j] = next[j] - z[j];
                     }
+                    if (accelerated()) {
+                        auto &mix = mixing[t * c.hi + i - 1];
+                        mix = {};
+                        mix.solve(z, d, i - 1, c.arch);
+                        mix.forward(z, d, next);
+                        for (int j = 0; j < d; ++j) {
+                            // Compare like-for-like residuals at the original damping factor.
+                            delta[j] = .35f * (v[j] - z[j]);
+                        }
+                    }
                     steps[t] = i;
                     bool done = i >= c.lo && norm(delta) < c.tol * (std::sqrt(dot(z, z, d)) + 1e-8f);
                     z = next;
@@ -1038,6 +1094,10 @@ struct Model : Tape {
         }
         iterations = std::accumulate(steps.begin(), steps.end(), iterations);
         ops.emplace_back([this, inputs, outputs, bias, stride, n] {
+            if (accelerated()) {
+                research::solver_backward(*this, inputs, outputs, bias, stride, mixing);
+                return;
+            }
             V grad(d), prev(d), pre(d);
             // Shared weight and bias gradients follow the original reverse tape order.
             for (int t = n - 1; t >= 0; --t) {
@@ -1122,7 +1182,9 @@ struct Model : Tape {
         refine(y, step / 2, offset);
     }
     using Bank = std::vector<std::pair<float, int>>;
-    int mix(int a, int current, int previous, Bank &bank) {
+    int mix(int a, int current, int previous, Bank &bank, research::AnchorUtility *utility = nullptr) {
+        if (utility)
+            utility->observe(x(a));
         const V &prev = x(previous);
         if (c.anchors) {
             V diff = x(a);
@@ -1130,7 +1192,7 @@ struct Model : Tape {
                 diff[j] -= prev[j];
             float denom = norm(prev) + (c.symmetric ? norm(x(a)) : 0.f);
             float score = norm(diff) / (denom + 1e-6f);
-            if (c.static_keys && int(bank.size()) == c.anchors)
+            if (c.static_keys && !utility && int(bank.size()) == c.anchors)
                 bank.pop_back();
             if (!c.static_keys && c.anchor_tau > 0) {
                 float age = std::exp(-1.f / c.anchor_tau);
@@ -1139,20 +1201,37 @@ struct Model : Tape {
             }
             bool accept = true;
             if (int(bank.size()) == c.anchors) {
-                auto low = std::min_element(bank.begin(), bank.end());
-                if (score < low->first)
-                    accept = false;
-                else {
-                    bank.erase(low);
-                    if (measuring)
-                        ++replaced;
+                if (utility) {
+                    int index = utility->victim(bank, score, c.arch.exploration,
+                                                measuring ? &counters : nullptr);
+                    if (index < 0)
+                        accept = false;
+                    else {
+                        bank.erase(bank.begin() + index);
+                        utility->meta.erase(utility->meta.begin() + index);
+                        if (measuring)
+                            ++replaced;
+                    }
+                } else {
+                    auto low = std::min_element(bank.begin(), bank.end());
+                    if (score < low->first)
+                        accept = false;
+                    else {
+                        bank.erase(low);
+                        if (measuring)
+                            ++replaced;
+                    }
                 }
             }
             if (accept) {
+                if (utility)
+                    utility->meta.emplace_back();
                 int key = c.context_gain ? add(a, previous, 1, c.context_gain) : a;
                 bank.emplace_back(score, key);
             }
         }
+        if (utility)
+            utility->query(*this, bank, x(a));
         IDs keys;
         for (auto k : bank)
             keys.push_back(k.second);
@@ -1183,10 +1262,14 @@ struct Model : Tape {
             bank.emplace_back(k.first, put(k.second));
         int bias = row(p[4], 0, d);
         IDs y;
+        int err = -1;
         for (size_t t = 0; t < input.size(); ++t) {
             int a = input[t];
             int prev = t ? states[t - 1] : initial;
-            int h = mix(a, states[t], prev, bank);
+            int current = state.memory.features(*this, a, states[t], prev, err, c.arch,
+                                                measuring ? &counters : nullptr);
+            int h = mix(a, current, prev, bank,
+                        c.arch.on(research::Utility) ? &state.memory.utility : nullptr);
             y.push_back(h);
         }
         state.h = x(states.back());
@@ -1195,6 +1278,10 @@ struct Model : Tape {
             state.keys.emplace_back(k.first, x(k.second));
         if (c.hi)
             y = solve_block(y, bias);
+        if (c.arch.on(research::Grid))
+            for (size_t t = 0; t < y.size(); ++t)
+                state.memory.grid.step(x(t ? states[t - 1] : initial), x(states[t]), x(y[t]),
+                                       c.arch.threshold, c.levels, measuring ? &counters : nullptr);
         if (c.levels) {
             int step = 1 << (c.levels - 1);
             IDs shifted;
@@ -1294,7 +1381,7 @@ struct Model : Tape {
                     const float *z = history.data() + t * stride + 2 * (steps[t] - 1) * d;
                     double change = 0, base = 0;
                     for (int j = 0; j < d; ++j) {
-                        double diff = z[j + 2 * d] - z[j];
+                        double diff = accelerated() ? .35f * (z[j + d] - z[j]) : z[j + 2 * d] - z[j];
                         change += diff * diff;
                         base += double(z[j]) * z[j];
                     }
@@ -1371,15 +1458,21 @@ struct Model : Tape {
             }
             cache.prefix[level] = b;
         }
+        rotation.step(state.h, x(a), decay, b);
         state.h = b;
         Bank bank;
         for (auto &k : state.keys)
             bank.emplace_back(k.first, put(k.second));
-        int h = mix(a, put(b), previous, bank);
+        int err = -1;
+        int current = state.memory.features(*this, a, put(b), previous, err, c.arch, nullptr);
+        int h = mix(a, current, previous, bank,
+                    c.arch.on(research::Utility) ? &state.memory.utility : nullptr);
         state.keys.clear();
         for (auto k : bank)
             state.keys.emplace_back(k.first, x(k.second));
         int z = solve_block({h}, row(p[4], 0, d)).front();
+        if (c.arch.on(research::Grid))
+            state.memory.grid.step(x(previous), b, x(z), c.arch.threshold, c.levels, nullptr);
         V result = x(z);
         if (c.levels) {
             auto grid_step = [&](int offset) {
@@ -1516,17 +1609,23 @@ struct Model : Tape {
                  v.second.capacity();
         for (auto &v : nodes)
             n += v.x.capacity() + v.g.capacity();
-        return (n + history.capacity()) * sizeof(float) + steps.capacity() * sizeof(int);
+        return mixing.capacity() * sizeof(research::Mixing) + (n + history.capacity()) * sizeof(float) +
+               steps.capacity() * sizeof(int);
     }
 };
 
+} // namespace modern
+#include "architecture/experiment.hpp"
+namespace modern {
 inline int run(int argc, char **argv) {
+    research::Plan plan;
     Config c;
     Plateau schedule;
     Sampling sampling;
     Optimizer opt;
     std::string output;
     bool diagnostics = false, ablate = false, eval_only = false;
+    std::map<std::string, std::string> architecture;
     std::string best_path;
     Training training;
     bool save_best = false, stop = false, baseline = false, use_cache = true;
@@ -1553,10 +1652,20 @@ inline int run(int argc, char **argv) {
             if (used != s.size() || !std::isfinite(dst))
                 throw std::invalid_argument(k);
         };
+        if (k.size() > 2 && research::option(k.substr(2)) && options.count(k))
+            throw std::invalid_argument("duplicate architecture option " + k);
         if (k == "--math" && options.count(k))
             throw std::invalid_argument("duplicate --math");
         options.insert(k);
-        if (k == "--symmetric")
+        if (k.size() > 2 && research::option(k.substr(2)))
+            architecture[k.substr(2)] = value();
+        else if (k == "--experiment")
+            plan.enabled = true;
+        else if (k == "--seeds")
+            plan.seeds = value();
+        else if (k == "--suite")
+            plan.suite = value();
+        else if (k == "--symmetric")
             c.symmetric = true;
         else if (k == "--overlap")
             c.overlap = true;
@@ -1798,6 +1907,13 @@ inline int run(int argc, char **argv) {
         cfg.dim = c.d;
         cfg.seq_len = h.length;
     }
+    c.arch.apply(architecture);
+    if (c.arch.on(research::Utility) && !c.anchors)
+        throw std::invalid_argument("anchor-utility requires anchors");
+    if (!plan.enabled && (options.count("--suite") || options.count("--seeds")))
+        throw std::invalid_argument("--suite and --seeds require experiment");
+    if (c.arch.mask && c.kind != "hlrc" && !compare)
+        throw std::invalid_argument("research options require HLRC");
     schedule.validate();
     if (eval_only) {
         if (!cfg.load_weights || options.count("--epochs"))
@@ -1867,6 +1983,9 @@ inline int run(int argc, char **argv) {
             throw std::invalid_argument("ngrams require train and validation data");
         ngrams(all.substr(0, split), validation);
     }
+    if (plan.enabled)
+        return research::experiment(plan, c, cfg, opt, training, schedule, all.substr(0, split),
+                                    validation, diagnostics);
     if (!compare && !inference && !eval_only && (stop || save_best || training.best >= 0) &&
         !validation.empty()) {
         if (!schedule.enabled)
@@ -1879,7 +1998,10 @@ inline int run(int argc, char **argv) {
     for (auto kind : kinds) {
         c.kind = kind;
         std::mt19937 rng(42);
-        Model model(c, rng, opt);
+        Config actual = c;
+        if (kind != "hlrc")
+            actual.arch = {};
+        Model model(actual, rng, opt);
         model.diagnostics = diagnostics;
         model.use_cache = use_cache;
         model.sampling = sampling;
@@ -1925,6 +2047,8 @@ inline int run(int argc, char **argv) {
                     throw std::invalid_argument("best weights must have a separate path");
             }
         }
+        if (actual.arch.mask || (!architecture.empty() && cfg.load_weights))
+            std::cout << "active_architecture=" << actual.arch.label() << std::endl;
         int completed = 0;
         double seconds = 0;
         auto evaluate = [&]() {
@@ -1950,6 +2074,9 @@ inline int run(int argc, char **argv) {
                 if (!validation.empty()) {
                     double val_loss = evaluate();
                     row << " val_loss=" << val_loss;
+                    if (diagnostics)
+                        row << " gap=" << val_loss - loss << " bpb=" << val_loss / std::log(2.)
+                            << " ppl=" << std::exp(val_loss);
                     if (model.training.warmed >= model.training.warmup)
                         next_lr = schedule.next(val_loss, cfg.lr);
                     if (stop || save_best || model.training.best >= 0)
@@ -1964,6 +2091,10 @@ inline int run(int argc, char **argv) {
                 if (diagnostics)
                     row << train_stats << (validation.empty() ? " train" : " val") << "_"
                         << model.phase_stats().substr(1);
+                if (diagnostics)
+                    row << " train_KiB_s="
+                        << ((split - 1) * double(completed) / std::max(seconds, 1e-9) / 1024)
+                        << " buffer_KiB=" << model.capacity_bytes() / 1024;
                 if (improved && save_best)
                     row << " best_saved";
                 bool halt = stop && model.training.stale >= stop_after;
@@ -1988,8 +2119,9 @@ inline int run(int argc, char **argv) {
             std::cout << summary.str() << " val_loss=" << loss
                       << " validation_bits_per_byte=" << loss / std::log(2.) << '\n';
         } else {
+            double reference_loss = 0;
             if (eval_only) {
-                double loss = evaluate();
+                double loss = reference_loss = evaluate();
                 if (diagnostics)
                     std::cout << model.stats() << model.phase_stats() << std::endl;
                 std::cout << "val_loss=" << loss << " bits_per_byte=" << loss / std::log(2.)
@@ -1997,19 +2129,32 @@ inline int run(int argc, char **argv) {
             }
             if (ablate && (cfg.epochs || eval_only)) {
                 // Evaluation only: fixed weights, fresh recurrent state for every pass.
+                if (!eval_only)
+                    reference_loss = evaluate();
                 auto saved = model.c;
                 auto scales = model.decay;
-                auto report = [&](const char *label) {
+                auto report = [&](const std::string &label) {
                     double loss = evaluate();
-                    std::cout << "ablation=" << label << " val_loss=" << loss << std::endl;
+                    std::cout << "ablation=" << label << " val_loss=" << loss
+                              << " delta_val=" << loss - reference_loss << std::endl;
                     model.c = saved;
                     model.decay = scales;
+                    model.rotation = research::Rotation(saved.arch.phase_dim(model.d));
                 };
+                for (size_t j = 0; j < research::names.size(); ++j) {
+                    unsigned bit = 1u << j;
+                    if (!(saved.arch.mask & bit))
+                        continue;
+                    model.c.arch.mask &= ~bit;
+                    model.rotation = research::Rotation(model.c.arch.phase_dim(model.d));
+                    report(std::string("no_") + research::names[j]);
+                }
                 model.c.beta = .25f;
                 report("beta_025");
                 model.c.anchors = 0;
                 report("no_anchors");
                 model.c.levels = 0;
+                model.c.arch.mask &= ~research::Grid;
                 report("no_L4");
                 model.c.hi = 0;
                 report("no_L3");
@@ -2037,6 +2182,7 @@ inline int run(int argc, char **argv) {
                     loss += costs[uint8_t(validation[i + 1])];
                 }
                 std::cout << "ablation=one_byte val_loss=" << loss / (validation.size() - 1)
+                          << " delta_val=" << loss / (validation.size() - 1) - reference_loss
                           << std::endl;
             }
             if (eval_only)
