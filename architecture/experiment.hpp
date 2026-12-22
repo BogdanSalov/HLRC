@@ -113,7 +113,7 @@ inline Result trial(const Config &config, const hlrc::TrainCliConfig &cli, Optim
         auto before = std::clock();
         hlrc::Progress progress("experiment " + std::to_string(ep) + "/" + std::to_string(cli.epochs),
                                 train.size() - 1, false);
-        r.train = model.epoch(train, cli.seq_len, cli.batch_size, lr, true, &progress);
+        r.train = model.epoch(train, cli.seq_len, cli.batch_size, lr, true, &progress, cli.stride);
         r.cpu += double(std::clock() - before) / CLOCKS_PER_SEC;
         r.wall += elapsed(start);
         progress.clear();
