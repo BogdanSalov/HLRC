@@ -129,6 +129,24 @@ void check_upgrade() {
 }
 int main() {
     check_upgrade();
+    // BF16 ties round to the even significand, also for negative values.
+    assert(round_operand(1.f + 1.f / 256, Math::BF16) == 1.f);
+    assert(round_operand(-1.f - 3.f / 256, Math::BF16) == -1.f - 2.f / 128);
+    std::mt19937 generator(5);
+    Param param(3, generator, 0);
+    param.w = {1.002f, -1.007f, 0.f};
+    Config math_cfg;
+    math_cfg.math = Math::BF16;
+    param.refresh(math_cfg);
+    assert(param.cache[0] == 1 && param.cache[1] == -1.f - 1.f / 128);
+#ifdef __FLT16_MANT_DIG__
+    math_cfg.math = Math::FP16;
+    param.refresh(math_cfg);
+    assert(param.cache[0] == 1.f + 2.f / 1024);
+#endif
+    math_cfg.math = Math::FP32;
+    param.refresh(math_cfg);
+    assert(param.cache == param.w && param.w[0] == 1.002f);
     check_training_options();
 #ifdef _OPENMP
     omp_set_num_threads(3);

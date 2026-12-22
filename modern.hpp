@@ -1,5 +1,6 @@
 #pragma once
 #include "training.hpp"
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <set>
@@ -177,16 +178,71 @@ inline double gram_bound(const V &w, int d) {
     return std::sqrt(*std::max_element(rows.begin(), rows.end())) * (1 + 1e-7);
 }
 
+enum class Math { Log, Log16, FP32, FP16, BF16 };
+inline const char *math_name(Math mode) {
+    switch (mode) {
+    case Math::Log:
+        return "log";
+    case Math::Log16:
+        return "log16";
+    case Math::FP32:
+        return "fp32";
+    case Math::FP16:
+        return "fp16";
+    case Math::BF16:
+        return "bf16";
+    }
+    throw std::invalid_argument("invalid math mode");
+}
+inline Math parse_math(const std::string &name) {
+    for (Math m : {Math::Log, Math::Log16, Math::FP32, Math::FP16, Math::BF16})
+        if (name == math_name(m))
+            return m;
+    throw std::invalid_argument("--math expects fp32, log, log16, fp16 or bf16");
+}
+inline Math legacy_math(bool log, bool half) {
+    if (half && !log)
+        throw std::invalid_argument("invalid log arithmetic flags");
+    return half ? Math::Log16 : log ? Math::Log : Math::FP32;
+}
+// Emulate reduced precision on CPUs without native low-precision vector arithmetic.
+inline float round_operand(float x, Math mode) {
+    if (!std::isfinite(x))
+        throw std::overflow_error("nonfinite operand");
+    if (mode == Math::BF16) {
+        static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+        uint32_t bits;
+        std::memcpy(&bits, &x, 4);
+        // Round to nearest, ties to even.
+        bits = (bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u;
+        std::memcpy(&x, &bits, 4);
+    } else {
+#ifdef __FLT16_MANT_DIG__
+        if (std::abs(x) > 65504.f)
+            throw std::overflow_error("FP16 operand overflow");
+        x = float(_Float16(x));
+#else
+        throw std::runtime_error("FP16 unsupported");
+#endif
+    }
+    if (!std::isfinite(x))
+        throw std::overflow_error("nonfinite reduced precision operand");
+    return x;
+}
+
 struct Config {
     int d = 32, anchors = 4, levels = 4, lo = 2, hi = 16, threads = 4;
     float tol = 1e-4f, beta = .5f;
-    bool half = false, parallel = true, carry = true, multi = true, static_keys = false, log = true;
+    bool parallel = true, carry = true, multi = true, static_keys = false;
+    Math math = Math::Log;
+    bool logarithmic() const { return math == Math::Log || math == Math::Log16; }
+    bool reduced() const { return math == Math::FP16 || math == Math::BF16; }
     std::string kind = "hlrc";
     bool symmetric = false, overlap = false, learn_decay = false;
     float anchor_tau = 0, context_gain = 0;
     int fast = 0;
     bool upgraded() const {
-        return symmetric || overlap || learn_decay || anchor_tau || context_gain || fast;
+        return reduced() || symmetric || overlap || learn_decay || anchor_tau || context_gain || fast;
     }
     void check_memory() const {
         if (!std::isfinite(anchor_tau) || anchor_tau < 0 || !(context_gain >= 0 && context_gain <= 1) ||
@@ -260,7 +316,7 @@ struct ModelHeader {
             a.d < 1 || a.d > 2048 || length < 2 || length > 1048576 || batch < 1 || !std::isfinite(lr) ||
             lr < 0 || !std::isfinite(a.tol) || a.tol < 0 || !(a.beta >= 0 && a.beta <= 1) ||
             a.anchors < 0 || a.levels < 0 || a.levels > 20 || a.lo < 1 || a.hi < a.lo || a.hi > 512 ||
-            a.threads < 1 || a.threads > 256 || (a.half && !a.log))
+            a.threads < 1 || a.threads > 256)
             throw std::runtime_error("invalid model header");
     }
     // Explicit field order: no struct padding, pointers or implementation-defined bool sizes.
@@ -288,8 +344,8 @@ struct ModelHeader {
         word(config.hi);
         real(config.tol);
         real(config.beta);
-        word(config.multi | config.static_keys << 1 | config.carry << 2 | config.half << 3 |
-             config.log << 4 | config.parallel << 5);
+        word(config.multi | config.static_keys << 1 | config.carry << 2 |
+             (config.math == Math::Log16) << 3 | config.logarithmic() << 4 | config.parallel << 5);
         word(config.threads);
         word(batch);
         real(lr);
@@ -311,7 +367,8 @@ struct ModelHeader {
             word(uint32_t(opt.step >> 32));
             real(opt.decay);
             if (v6) {
-                word(config.symmetric | config.overlap << 1 | config.learn_decay << 2);
+                word(config.symmetric | config.overlap << 1 | config.learn_decay << 2 |
+                     (config.math == Math::FP16) << 3 | (config.math == Math::BF16) << 4);
                 real(config.anchor_tau);
                 real(config.context_gain);
                 word(config.fast);
@@ -382,8 +439,7 @@ struct ModelHeader {
             a.multi = flags & 1;
             a.static_keys = flags & 2;
             a.carry = flags & 4;
-            a.half = flags & 8;
-            a.log = flags & 16;
+            a.math = legacy_math(flags & 16, flags & 8);
             a.parallel = flags & 32;
             a.threads = integer();
             h.batch = integer();
@@ -418,8 +474,12 @@ struct ModelHeader {
             }
             if (v6) {
                 auto flags = word();
-                if (flags > 7)
+                if (flags > 31 || (flags & 24) == 24 || ((flags & 24) && a.logarithmic()))
                     fail();
+                if (flags & 8)
+                    a.math = Math::FP16;
+                if (flags & 16)
+                    a.math = Math::BF16;
                 a.symmetric = flags & 1;
                 a.overlap = flags & 2;
                 a.learn_decay = flags & 4;
@@ -454,8 +514,7 @@ struct ModelHeader {
             a.multi = flags[0] == '1';
             a.static_keys = flags[1] == '1';
             a.carry = flags[2] == '1';
-            a.half = flags[3] == '1';
-            a.log = flags[4] == '1';
+            a.math = legacy_math(flags[4] == '1', flags[3] == '1');
         } else if (std::string_view(magic, 8) == "HLRCWT01") {
             throw std::runtime_error("HLRCWT01 requires --legacy");
         } else
@@ -475,7 +534,8 @@ struct ModelHeader {
                   << " anchors=" << a.anchors << " levels=" << a.levels << " min_iters=" << a.lo
                   << " max_iters=" << a.hi << " tol=" << a.tol << " beta=" << a.beta
                   << " multi=" << a.multi << " static=" << a.static_keys << " carry=" << a.carry
-                  << " half=" << a.half << " log=" << a.log;
+                  << " half=" << (a.math == Math::Log16) << " log=" << a.logarithmic()
+                  << " math=" << math_name(a.kind == "hlrc" ? a.math : Math::FP32);
         if (version >= 6)
             std::cout << " symmetric=" << a.symmetric << " anchor_tau=" << a.anchor_tau
                       << " context_gain=" << a.context_gain << " overlap=" << a.overlap
@@ -511,15 +571,20 @@ struct Param {
     void refresh(const Config &c) {
         std::fill(g.begin(), g.end(), 0);
         cache = w;
-        if (!c.log || c.kind != "hlrc")
+        if (c.reduced() && c.kind == "hlrc") {
+            for (float &z : cache)
+                z = round_operand(z, c.math);
+            return;
+        }
+        if (!c.logarithmic() || c.kind != "hlrc")
             return;
 #ifdef __FLT16_MANT_DIG__
-        if (c.half) {
+        if (c.math == Math::Log16) {
             cache = decode<_Float16>(w);
             return;
         }
 #else
-        if (c.half)
+        if (c.math == Math::Log16)
             throw std::runtime_error("FP16 unsupported");
 #endif
         cache = decode<float>(w);
@@ -1060,11 +1125,14 @@ struct Model : Tape {
             keys.push_back(k.second);
         int h = add(current, a, 1, .5f);
         // Same derivative as addition. FP16 uses straight-through rounding.
-        if (c.log)
+        if (c.reduced()) {
+            for (int j = 0; j < d; ++j)
+                x(h)[j] = round_operand(x(current)[j], c.math) + round_operand(.5f * x(a)[j], c.math);
+        } else if (c.logarithmic())
             for (int j = 0; j < d; ++j) {
                 float u = x(current)[j], v = .5f * x(a)[j];
 #ifdef __FLT16_MANT_DIG__
-                if (c.half)
+                if (c.math == Math::Log16)
                     x(h)[j] = Signed<_Float16>(u).plus(Signed<_Float16>(v));
                 else
 #endif
@@ -1350,10 +1418,9 @@ struct Model : Tape {
             if (h.length != len || a.kind != c.kind || a.d != d || a.anchors != c.anchors ||
                 a.levels != c.levels || a.lo != c.lo || a.hi != c.hi || a.tol != c.tol ||
                 a.beta != c.beta || a.multi != c.multi || a.static_keys != c.static_keys ||
-                a.carry != c.carry || a.half != c.half || a.log != c.log || a.fast != c.fast ||
-                a.overlap != c.overlap || a.learn_decay != c.learn_decay ||
-                a.context_gain != c.context_gain || a.symmetric != c.symmetric ||
-                a.anchor_tau != c.anchor_tau)
+                a.carry != c.carry || a.fast != c.fast || a.overlap != c.overlap ||
+                a.learn_decay != c.learn_decay || a.context_gain != c.context_gain ||
+                a.symmetric != c.symmetric || a.anchor_tau != c.anchor_tau)
                 throw std::runtime_error("incompatible weights/config");
             auto tmp = p;
             for (auto &v : tmp) {
@@ -1441,6 +1508,8 @@ inline int run(int argc, char **argv) {
             if (used != s.size() || !std::isfinite(dst))
                 throw std::invalid_argument(k);
         };
+        if (k == "--math" && options.count(k))
+            throw std::invalid_argument("duplicate --math");
         options.insert(k);
         if (k == "--symmetric")
             c.symmetric = true;
@@ -1522,10 +1591,12 @@ inline int run(int argc, char **argv) {
             compare = true;
         else if (k == "--model")
             c.kind = value();
+        else if (k == "--math")
+            c.math = parse_math(value());
         else if (k == "--half")
-            c.half = true;
+            c.math = Math::Log16;
         else if (k == "--no-log")
-            c.log = false;
+            c.math = Math::FP32;
         else if (k == "--serial")
             c.parallel = false;
         else if (k == "--reset")
@@ -1560,6 +1631,9 @@ inline int run(int argc, char **argv) {
             }
         }
     }
+    if (options.count("--math") + options.count("--half") + options.count("--no-log") > 1)
+        throw std::invalid_argument("choose only one of --math, --half, --no-log");
+    const Math requested = c.math;
     auto cfg = hlrc::parse_cli(args.size(), args.data(), true);
     sampling.validate();
     opt.validate();
@@ -1599,8 +1673,8 @@ inline int run(int argc, char **argv) {
         check("--single-scale", c.multi, saved.multi);
         check("--reset", c.carry, saved.carry);
         check("--static", c.static_keys, saved.static_keys);
-        check("--half", c.half, saved.half);
-        check("--no-log", c.log, saved.log);
+        check("--half", c.math, saved.math);
+        check("--no-log", c.math, saved.math);
         if (options.count("--threads"))
             saved.threads = c.threads;
         if (options.count("--serial"))
@@ -1657,6 +1731,11 @@ inline int run(int argc, char **argv) {
         if (previous > UINT64_MAX - uint64_t(cfg.epochs))
             throw std::invalid_argument("epoch overflow");
         c = saved;
+        // All modes share FP32 master weights. Select before building the working cache.
+        if (options.count("--math") && c.math != requested) {
+            c.math = requested;
+            std::cout << "active_math=" << math_name(requested) << '\n';
+        }
         cfg.dim = c.d;
         cfg.seq_len = h.length;
     }
@@ -1671,8 +1750,8 @@ inline int run(int argc, char **argv) {
     training.patience = stop ? stop_after : 0;
     training.validate();
     bool inference = cfg.load_weights && !cfg.epochs && !eval_only;
-    if (!c.log && c.half)
-        throw std::invalid_argument("--half requires log arithmetic");
+    if (!compare && c.kind != "hlrc" && options.count("--math") && requested != Math::FP32)
+        throw std::invalid_argument("only HLRC supports non-fp32 math");
     if (c.threads < 1 || c.threads > 256 || cfg.dim > 2048 || cfg.seq_len > 1048576 ||
         (compare && cfg.load_weights))
         throw std::invalid_argument("invalid modern options");
@@ -1834,6 +1913,7 @@ inline int run(int argc, char **argv) {
             params += v.w.size();
         std::ostringstream summary;
         summary << kind << " params=" << params << " buffer_bytes=" << model.capacity_bytes()
+                << " math=" << math_name(kind == "hlrc" ? model.c.math : Math::FP32)
                 << " train_Bps=" << double(split ? split - 1 : 0) * completed / std::max(seconds, 1e-9);
         if (compare) {
             double loss = evaluate();

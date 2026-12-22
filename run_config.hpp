@@ -132,6 +132,8 @@ inline std::vector<std::string> expand(int argc, char **argv) {
                      "reset",       "single-scale", "static",         "symmetric", "overlap",
                      "learn-decay", "save-best",    "early-stopping", "no-cache",  "ngrams"};
     Keys allowed;
+    if (!info)
+        allowed.insert("math");
     if (!compare)
         allowed.insert("weights");
     if (eval)
@@ -175,11 +177,19 @@ inline std::vector<std::string> expand(int argc, char **argv) {
         allowed.insert({"lr", "batch-size"});
     if (resume || generate || eval)
         allowed.insert({"threads", "serial"});
+    bool math_override = false;
     for (int i = first; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg.compare(0, 2, "--") || !allowed.count(arg.substr(2)))
             throw std::invalid_argument("invalid override for " + mode + ": " + arg);
         auto key = arg.substr(2);
+        if (key == "math" || key == "half" || key == "no-log") {
+            if (math_override)
+                throw std::invalid_argument("choose one arithmetic mode");
+            math_override = true;
+            for (auto name : {"math", "half", "no-log"})
+                opts.erase(name);
+        }
         if (flags.count(key))
             opts[key] = "true";
         else {

@@ -1134,6 +1134,7 @@ int main(int argc, char* argv[]) try {
                      "  evaluate  Score saved weights on validation data [--ablate]\n"
                      "  info      Inspect saved weights\n"
                      "  compare   Compare models on a corpus\n"
+                     "  --math fp32|log|log16|fp16|bf16  HLRC arithmetic (defaults to saved mode on load)\n"
                      "  hlrc --config FILE.ini  Run a single-mode config\n";
         return 0;
     }

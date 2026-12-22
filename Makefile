@@ -13,3 +13,4 @@ test: hlrc HLRC_tests modern_tests
 	sh config_test.sh
 	sh optimizer_test.sh
 	sh evolution_test.sh
+	sh math_test.sh
