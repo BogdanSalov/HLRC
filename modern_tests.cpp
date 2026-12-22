@@ -127,6 +127,23 @@ void check_upgrade() {
         assert(m.last_lr == .5f && m.clipped == 1 && std::abs(m.p[0].w[0] - start) <= .00501f);
     }
 }
+// Overlapping blocks are independent: clean state, every block weighted by its tokens.
+void check_stride() {
+    Config c;
+    c.d = 5;
+    std::mt19937 rng(8);
+    Model m(c, rng);
+    const std::string text = "abcdefghijk";
+    double sum = 0;
+    for (auto [start, size] : {std::pair{0, 5}, {2, 5}, {4, 5}, {6, 5}}) {
+        State fresh(c.d);
+        sum += m.block(std::string_view(text).substr(start, size), fresh, false);
+    }
+    assert(std::abs(m.epoch(text, 4, 1, 0, false, nullptr, 2) - sum / 16) < 1e-6);
+    // A stride of at least one block is the ordinary contiguous stream.
+    assert(m.epoch(text, 4, 1, 0, false, nullptr, 4) == m.epoch(text, 4, 1, 0, false));
+    assert(m.epoch(text, 4, 1, 0, false, nullptr, 9) == m.epoch(text, 4, 1, 0, false));
+}
 // Packed payloads, including a partial block and reserved codes.
 void check_quantization() {
     V original(135);
@@ -169,6 +186,7 @@ void check_quantization() {
 int main() {
     check_quantization();
     check_upgrade();
+    check_stride();
     // BF16 ties round to the even significand, also for negative values.
     assert(round_operand(1.f + 1.f / 256, Math::BF16) == 1.f);
     assert(round_operand(-1.f - 3.f / 256, Math::BF16) == -1.f - 2.f / 128);

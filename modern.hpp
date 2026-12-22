@@ -202,11 +202,6 @@ inline Math parse_math(const std::string &name) {
             return m;
     throw std::invalid_argument("--math expects fp32, log, log16, fp16 or bf16");
 }
-inline Math legacy_math(bool log, bool half) {
-    if (half && !log)
-        throw std::invalid_argument("invalid log arithmetic flags");
-    return half ? Math::Log16 : log ? Math::Log : Math::FP32;
-}
 // Emulate reduced precision on CPUs without native low-precision vector arithmetic.
 inline float round_operand(float x, Math mode) {
     if (!std::isfinite(x))
@@ -245,9 +240,6 @@ struct Config {
     bool symmetric = false, overlap = false, learn_decay = false;
     float anchor_tau = 0, context_gain = 0;
     int fast = 0;
-    bool upgraded() const {
-        return reduced() || symmetric || overlap || learn_decay || anchor_tau || context_gain || fast;
-    }
     void check_memory() const {
         arch.validate(d);
         if (!std::isfinite(anchor_tau) || anchor_tau < 0 || !(context_gain >= 0 && context_gain <= 1) ||
@@ -295,8 +287,10 @@ struct Plateau {
     }
 };
 
-// Native-endian FP32, as in HLRC2. Reject incompatible hosts before allocating weights.
+// Native-endian FP32. Reject incompatible hosts before allocating weights.
 struct ModelHeader {
+    static constexpr std::string_view magic = "HLRCBIN8";
+    static constexpr uint32_t header_bytes = 252;
     Config config;
     int length = 64, batch = 64;
     float lr = .05f;
@@ -304,7 +298,6 @@ struct ModelHeader {
     Plateau schedule{};
     Optimizer opt{};
     Training training{};
-    int version = 4;
     bool compact = false;
     size_t payload_size() const {
         size_t d = config.d;
@@ -344,17 +337,8 @@ struct ModelHeader {
         auto word = [&](uint32_t v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         auto real = [&](float v) { out.write(reinterpret_cast<const char *>(&v), 4); };
         static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
-        bool v8 = config.arch.mask != 0;
-        bool v7 = v8 || compact || config.weight_bits != 32;
-        bool v6 = v7 || config.upgraded() || training.active();
-        bool extended = v6 || opt.method != Optimizer::SGD || opt.tight;
-        out.write(v8         ? "HLRCBIN8"
-                  : v7       ? "HLRCBIN7"
-                  : v6       ? "HLRCBIN6"
-                  : extended ? "HLRCBIN5"
-                             : "HLRCBIN4",
-                  8);
-        word(v8 ? 252 : v7 ? 212 : v6 ? 208 : extended ? 156 : 136);
+        out.write(magic.data(), magic.size());
+        word(header_bytes);
         word(0x01020304);
         word(256);
         word(config.weight_bits);
@@ -386,32 +370,26 @@ struct ModelHeader {
         out.write(reinterpret_cast<const char *>(&schedule.best), 8);
         word(uint32_t(schedule.dataset));
         word(uint32_t(schedule.dataset >> 32));
-        if (extended) {
-            word(opt.method);
-            word(opt.tight);
-            word(uint32_t(opt.step));
-            word(uint32_t(opt.step >> 32));
-            real(opt.decay);
-            if (v6) {
-                word(config.symmetric | config.overlap << 1 | config.learn_decay << 2 |
-                     (config.math == Math::FP16) << 3 | (config.math == Math::BF16) << 4);
-                real(config.anchor_tau);
-                real(config.context_gain);
-                word(config.fast);
-                real(training.clip);
-                word(training.warmup);
-                word(training.warmed);
-                word(training.patience);
-                word(training.stale);
-                out.write(reinterpret_cast<const char *>(&training.best), 8);
-                word(uint32_t(training.dataset));
-                word(uint32_t(training.dataset >> 32));
-                if (v7)
-                    word(compact);
-                if (v8)
-                    config.arch.write(word, real);
-            }
-        }
+        word(opt.method);
+        word(opt.tight);
+        word(uint32_t(opt.step));
+        word(uint32_t(opt.step >> 32));
+        real(opt.decay);
+        word(config.symmetric | config.overlap << 1 | config.learn_decay << 2 |
+             (config.math == Math::FP16) << 3 | (config.math == Math::BF16) << 4);
+        real(config.anchor_tau);
+        real(config.context_gain);
+        word(config.fast);
+        real(training.clip);
+        word(training.warmup);
+        word(training.warmed);
+        word(training.patience);
+        word(training.stale);
+        out.write(reinterpret_cast<const char *>(&training.best), 8);
+        word(uint32_t(training.dataset));
+        word(uint32_t(training.dataset >> 32));
+        word(compact);
+        config.arch.write(word, real);
     }
     static ModelHeader read(std::istream &in) {
         static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
@@ -436,133 +414,90 @@ struct ModelHeader {
                 fail();
             return v;
         };
-        char magic[8];
-        if (!in.read(magic, 8))
+        char tag[8];
+        if (!in.read(tag, 8) || std::string_view(tag, 8) != magic || word() != header_bytes ||
+            word() != 0x01020304 || word() != 256)
             fail();
-        bool v8 = std::string_view(magic, 8) == "HLRCBIN8";
-        bool v7 = v8 || std::string_view(magic, 8) == "HLRCBIN7";
-        bool v6 = v7 || std::string_view(magic, 8) == "HLRCBIN6";
-        bool v5 = v6 || std::string_view(magic, 8) == "HLRCBIN5";
-        bool v4 = v5 || std::string_view(magic, 8) == "HLRCBIN4";
-        if (v4 || std::string_view(magic, 8) == "HLRCBIN3") {
-            h.version = v8 ? 8 : v7 ? 7 : v6 ? 6 : v5 ? 5 : v4 ? 4 : 3;
-            if (word() != (v8   ? 252u
-                           : v7 ? 212u
-                           : v6 ? 208u
-                           : v5 ? 156u
-                           : v4 ? 136u
-                                : 96u) ||
-                word() != 0x01020304 || word() != 256)
-                fail();
-            a.weight_bits = integer();
-            if (!v7 && a.weight_bits != 32)
-                fail();
-            uint32_t n = word();
-            char kind[12];
-            if (!in.read(kind, 12))
-                fail();
-            a.kind.assign(kind, std::find(kind, kind + 12, '\0'));
-            a.d = integer();
-            h.length = integer();
-            a.anchors = integer();
-            a.levels = integer();
-            a.lo = integer();
-            a.hi = integer();
-            a.tol = real();
-            a.beta = real();
-            auto flags = word();
-            if (flags > 63)
-                fail();
-            a.multi = flags & 1;
-            a.static_keys = flags & 2;
-            a.carry = flags & 4;
-            a.math = legacy_math(flags & 16, flags & 8);
-            a.parallel = flags & 32;
-            a.threads = integer();
-            h.batch = integer();
-            h.lr = real();
-            h.epochs = word();
-            h.epochs |= uint64_t(word()) << 32;
-            if (v4) {
-                auto &s = h.schedule;
-                auto enabled = word();
-                if (enabled > 1)
-                    fail();
-                s.enabled = enabled;
-                s.patience = integer();
-                s.stale = integer();
-                s.factor = real();
-                s.delta = real();
-                s.floor = real();
-                if (!in.read(reinterpret_cast<char *>(&s.best), 8))
-                    fail();
-                s.dataset = word();
-                s.dataset |= uint64_t(word()) << 32;
-            }
-            if (v5) {
-                h.opt.method = integer();
-                auto tight = word();
-                if (tight > 1)
-                    fail();
-                h.opt.tight = tight;
-                h.opt.step = word();
-                h.opt.step |= uint64_t(word()) << 32;
-                h.opt.decay = real();
-            }
-            if (v6) {
-                auto flags = word();
-                if (flags > 31 || (flags & 24) == 24 || ((flags & 24) && a.logarithmic()))
-                    fail();
-                if (flags & 8)
-                    a.math = Math::FP16;
-                if (flags & 16)
-                    a.math = Math::BF16;
-                a.symmetric = flags & 1;
-                a.overlap = flags & 2;
-                a.learn_decay = flags & 4;
-                a.anchor_tau = real();
-                a.context_gain = real();
-                a.fast = integer();
-                auto &t = h.training;
-                t.clip = real();
-                t.warmup = integer();
-                t.warmed = integer();
-                t.patience = integer();
-                t.stale = integer();
-                if (!in.read(reinterpret_cast<char *>(&t.best), 8))
-                    fail();
-                t.dataset = word();
-                t.dataset |= uint64_t(word()) << 32;
-            }
-            if (v7) {
-                auto flag = word();
-                if (flag > 1)
-                    fail();
-                h.compact = flag;
-            }
-            if (v8)
-                a.arch.read(integer, real);
-            if (n != h.count())
-                fail();
-        } else if (std::string_view(magic, 6) == "HLRC2 ") {
-            h.version = 2;
-            in.seekg(0);
-            char line[512];
-            if (!in.getline(line, sizeof line))
-                fail();
-            std::istringstream s(line);
-            std::string tag, flags, extra;
-            if (!(s >> tag >> a.kind >> a.d >> h.length >> a.anchors >> a.levels >> a.lo >> a.hi >>
-                  a.tol >> a.beta >> flags) ||
-                flags.size() != 5 || flags.find_first_not_of("01") != std::string::npos || (s >> extra))
-                fail();
-            a.multi = flags[0] == '1';
-            a.static_keys = flags[1] == '1';
-            a.carry = flags[2] == '1';
-            a.math = legacy_math(flags[4] == '1', flags[3] == '1');
-        } else if (std::string_view(magic, 8) == "HLRCWT01") {
-            throw std::runtime_error("HLRCWT01 requires --legacy");
-        } else
+        a.weight_bits = integer();
+        uint32_t n = word();
+        char kind[12];
+        if (!in.read(kind, 12))
+            fail();
+        a.kind.assign(kind, std::find(kind, kind + 12, '\0'));
+        a.d = integer();
+        h.length = integer();
+        a.anchors = integer();
+        a.levels = integer();
+        a.lo = integer();
+        a.hi = integer();
+        a.tol = real();
+        a.beta = real();
+        auto flags = word();
+        if (flags > 63)
+            fail();
+        a.multi = flags & 1;
+        a.static_keys = flags & 2;
+        a.carry = flags & 4;
+        if ((flags & 24) == 8)
+            fail();
+        a.math = flags & 8 ? Math::Log16 : flags & 16 ? Math::Log : Math::FP32;
+        a.parallel = flags & 32;
+        a.threads = integer();
+        h.batch = integer();
+        h.lr = real();
+        h.epochs = word();
+        h.epochs |= uint64_t(word()) << 32;
+        auto &s = h.schedule;
+        auto enabled = word();
+        if (enabled > 1)
+            fail();
+        s.enabled = enabled;
+        s.patience = integer();
+        s.stale = integer();
+        s.factor = real();
+        s.delta = real();
+        s.floor = real();
+        if (!in.read(reinterpret_cast<char *>(&s.best), 8))
+            fail();
+        s.dataset = word();
+        s.dataset |= uint64_t(word()) << 32;
+        h.opt.method = integer();
+        auto tight = word();
+        if (tight > 1)
+            fail();
+        h.opt.tight = tight;
+        h.opt.step = word();
+        h.opt.step |= uint64_t(word()) << 32;
+        h.opt.decay = real();
+        auto extra = word();
+        if (extra > 31 || (extra & 24) == 24 || ((extra & 24) && a.logarithmic()))
+            fail();
+        if (extra & 8)
+            a.math = Math::FP16;
+        if (extra & 16)
+            a.math = Math::BF16;
+        a.symmetric = extra & 1;
+        a.overlap = extra & 2;
+        a.learn_decay = extra & 4;
+        a.anchor_tau = real();
+        a.context_gain = real();
+        a.fast = integer();
+        auto &t = h.training;
+        t.clip = real();
+        t.warmup = integer();
+        t.warmed = integer();
+        t.patience = integer();
+        t.stale = integer();
+        if (!in.read(reinterpret_cast<char *>(&t.best), 8))
+            fail();
+        t.dataset = word();
+        t.dataset |= uint64_t(word()) << 32;
+        auto flag = word();
+        if (flag > 1)
+            fail();
+        h.compact = flag;
+        a.arch.read(integer, real);
+        if (n != h.count())
             fail();
         h.validate();
         auto start = in.tellg();
@@ -574,42 +509,36 @@ struct ModelHeader {
     }
     void show() const {
         const auto &a = config;
-        std::cout << "version=" << version << " model=" << a.kind << " dim=" << a.d
+        std::cout << "version=" << magic.back() << " model=" << a.kind << " dim=" << a.d
                   << " seq_len=" << length << " vocab=256 weight_type=" << quant::name(a.weight_bits)
                   << " compact=" << compact << " params=" << count() << " anchors=" << a.anchors
                   << " levels=" << a.levels << " min_iters=" << a.lo << " max_iters=" << a.hi
                   << " tol=" << a.tol << " beta=" << a.beta << " multi=" << a.multi
                   << " static=" << a.static_keys << " carry=" << a.carry
-                  << " half=" << (a.math == Math::Log16) << " log=" << a.logarithmic()
                   << " math=" << math_name(a.kind == "hlrc" ? a.math : Math::FP32);
-        if (version >= 8)
-            std::cout << " architecture=" << a.arch.label()
-                      << " phase_channels=" << a.arch.phase_dim(a.d) << " error_decay=" << a.arch.rho
-                      << " error_gain=" << a.arch.error_gain << " transition_slots=" << a.arch.slots
-                      << " anchor_exploration=" << a.arch.exploration
-                      << " solver_history=" << a.arch.history << " second_order_gain=" << a.arch.gain
-                      << " boundary_threshold=" << a.arch.threshold
-                      << " hypothesis_dim=" << a.arch.width;
-        if (version >= 6)
-            std::cout << " symmetric=" << a.symmetric << " anchor_tau=" << a.anchor_tau
-                      << " context_gain=" << a.context_gain << " overlap=" << a.overlap
-                      << " fast_channels=" << a.fast << " learn_decay=" << a.learn_decay
-                      << " clip_norm=" << training.clip << " warmup=" << training.warmed << "/"
-                      << training.warmup << " early_patience=" << training.patience
-                      << " early_stale=" << training.stale << " minimum_val_loss=" << training.best;
-        if (version >= 3)
-            std::cout << " parallel=" << a.parallel << " threads=" << a.threads
-                      << " batch_size=" << batch << " lr=" << lr << " trained_epochs=" << epochs;
+        std::cout << " architecture=" << a.arch.label()
+                  << " phase_channels=" << a.arch.phase_dim(a.d) << " error_decay=" << a.arch.rho
+                  << " error_gain=" << a.arch.error_gain << " transition_slots=" << a.arch.slots
+                  << " anchor_exploration=" << a.arch.exploration
+                  << " solver_history=" << a.arch.history << " second_order_gain=" << a.arch.gain
+                  << " boundary_threshold=" << a.arch.threshold
+                  << " hypothesis_dim=" << a.arch.width;
+        std::cout << " symmetric=" << a.symmetric << " anchor_tau=" << a.anchor_tau
+                  << " context_gain=" << a.context_gain << " overlap=" << a.overlap
+                  << " fast_channels=" << a.fast << " learn_decay=" << a.learn_decay
+                  << " clip_norm=" << training.clip << " warmup=" << training.warmed << "/"
+                  << training.warmup << " early_patience=" << training.patience
+                  << " early_stale=" << training.stale << " minimum_val_loss=" << training.best;
+        std::cout << " parallel=" << a.parallel << " threads=" << a.threads
+                  << " batch_size=" << batch << " lr=" << lr << " trained_epochs=" << epochs;
         std::cout << " optimizer=" << Optimizer::names[opt.method] << " step=" << opt.step
                   << " norm_bound=" << (opt.tight ? "gram" : "classic") << " weight_decay=" << opt.decay;
-        if (version >= 4) {
-            std::cout << " lr_scheduler=" << (schedule.enabled ? "plateau" : "off")
-                      << " lr_patience=" << schedule.patience << " lr_factor=" << schedule.factor
-                      << " lr_min_delta=" << schedule.delta << " min_lr=" << schedule.floor
-                      << " stale=" << schedule.stale;
-            if (schedule.best >= 0)
-                std::cout << " best_val_loss=" << schedule.best;
-        }
+        std::cout << " lr_scheduler=" << (schedule.enabled ? "plateau" : "off")
+                  << " lr_patience=" << schedule.patience << " lr_factor=" << schedule.factor
+                  << " lr_min_delta=" << schedule.delta << " min_lr=" << schedule.floor
+                  << " stale=" << schedule.stale;
+        if (schedule.best >= 0)
+            std::cout << " best_val_loss=" << schedule.best;
         std::cout << '\n';
     }
 };
@@ -1360,19 +1289,23 @@ struct Model : Tape {
         return loss;
     }
     double epoch(std::string_view data, int len, int batch, float lr, bool train,
-                 hlrc::Progress *progress = nullptr) {
-        if (data.size() < 2 || len < 1 || batch < 1)
+                 hlrc::Progress *progress = nullptr, int block_stride = 0) {
+        if (data.size() < 2 || len < 1 || batch < 1 || block_stride < 0)
             throw std::invalid_argument("epoch dimensions");
         measuring = diagnostics;
         if (measuring)
             begin_stats();
         State state(d);
         double loss = 0;
-        size_t tokens = 0;
-        for (size_t i = 0, n = 0; i + 1 < data.size(); i += len) {
-            if (!c.carry)
+        size_t tokens = 0, total = 0;
+        // Overlapping blocks revisit bytes, so each one starts from a clean state.
+        const bool overlapping = block_stride && block_stride < len;
+        const size_t hop = overlapping ? block_stride : len;
+        for (size_t i = 0, n = 0, end = 0; end < data.size(); i += hop) {
+            if (!c.carry || overlapping)
                 state = State(d);
             auto chunk = data.substr(i, size_t(len) + 1);
+            end = i + chunk.size();
             loss += block(chunk, state, train);
             if (measuring && c.kind == "hlrc" && c.hi) {
                 size_t stride = size_t(2 * c.hi + 1) * d;
@@ -1396,17 +1329,16 @@ struct Model : Tape {
                 }
             }
             tokens += chunk.size() - 1;
-            if (train && (++n == size_t(batch) || i + chunk.size() == data.size())) {
+            total += chunk.size() - 1;
+            if (train && (++n == size_t(batch) || end == data.size())) {
                 update(lr, tokens);
                 tokens = n = 0;
             }
-            if (progress) {
-                size_t done = i + chunk.size() - 1;
-                progress->report(done, loss / done);
-            }
+            if (progress)
+                progress->report(end - 1, loss / total);
         }
         measuring = false;
-        return loss / (data.size() - 1);
+        return loss / total;
     }
     // Streaming inclusive prefix scan. Keep the same merge order as scan(), including
     // its initial-state leaf and binary reduction tree, to avoid changing sampling.
@@ -1751,10 +1683,6 @@ inline int run(int argc, char **argv) {
             output = value();
         else if (k == "--math")
             c.math = parse_math(value());
-        else if (k == "--half")
-            c.math = Math::Log16;
-        else if (k == "--no-log")
-            c.math = Math::FP32;
         else if (k == "--serial")
             c.parallel = false;
         else if (k == "--reset")
@@ -1777,23 +1705,19 @@ inline int run(int argc, char **argv) {
             numeric(c.beta);
         else if (k == "--threads")
             numeric(c.threads);
-        else if (k == "--stride")
-            throw std::invalid_argument("use --legacy for overlapping blocks");
         else {
             args.push_back(argv[i]);
             if (k == "--weights")
                 explicit_path = true;
-            if (k != "--no-bench" && k != "--load-weights") {
+            if (k != "--load-weights") {
                 value();
                 args.push_back(argv[i]);
             }
         }
     }
-    if (options.count("--math") + options.count("--half") + options.count("--no-log") > 1)
-        throw std::invalid_argument("choose only one of --math, --half, --no-log");
     const Math requested = c.math;
     const int target_bits = c.weight_bits;
-    auto cfg = hlrc::parse_cli(args.size(), args.data(), true);
+    auto cfg = hlrc::parse_cli(args.size(), args.data());
     if (options.count("--output") && (output.empty() || !cfg.load_weights || info || eval_only ||
                                       options.count("--epochs") || !options.count("--weight-type")))
         throw std::invalid_argument("use quantize with --output and --weight-type");
@@ -1835,8 +1759,6 @@ inline int run(int argc, char **argv) {
         check("--single-scale", c.multi, saved.multi);
         check("--reset", c.carry, saved.carry);
         check("--static", c.static_keys, saved.static_keys);
-        check("--half", c.math, saved.math);
-        check("--no-log", c.math, saved.math);
         if (options.count("--threads"))
             saved.threads = c.threads;
         if (options.count("--serial"))
@@ -2061,7 +1983,8 @@ inline int run(int argc, char **argv) {
                                     split - 1, ep == 0);
             auto start = hlrc::Clock::now();
             double loss =
-                model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true, &progress);
+                model.epoch(all.substr(0, split), cfg.seq_len, cfg.batch_size, cfg.lr, true, &progress,
+                            cfg.stride);
             ++completed;
             seconds += std::chrono::duration<double>(hlrc::Clock::now() - start).count();
             progress.clear();

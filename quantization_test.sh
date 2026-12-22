@@ -14,7 +14,7 @@ for type in fp32 int16 int8 int6 int4 int3 int2; do
     size=$(wc -c <"$file")
     test "$size" -lt "$last"
     last=$size
-    ./hlrc info --weights "$file" | grep -q "version=7 .*weight_type=$type compact=1"
+    ./hlrc info --weights "$file" | grep -q "version=8 .*weight_type=$type compact=1"
     ./hlrc generate "$@" --weights "$file" --seed 73 --gen-len 100 | tail -c 101 >"$tmp/text"
     ./hlrc generate "$@" --weight-type "$type" --seed 73 --gen-len 100 | tail -c 101 | cmp - "$tmp/text"
     ./hlrc evaluate "$@" --weights "$file" | grep '^val_loss=' >"$tmp/score"
@@ -29,5 +29,5 @@ cmp "$tmp/ref" "$tmp/weights.bin"
 loss=$(sed -n 's/^epoch=.* val_loss=\([^ ]*\).*/\1/p' "$tmp/log")
 test -n "$loss"
 ./hlrc evaluate "$@" | grep -Fq "val_loss=$loss "
-head -c 220 "$tmp/weights.bin" >"$tmp/bad"
+head -c 260 "$tmp/weights.bin" >"$tmp/bad"
 if ./hlrc info --weights "$tmp/bad" >/dev/null 2>&1; then exit 1; fi

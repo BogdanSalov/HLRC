@@ -26,8 +26,4 @@ for mode in $modes; do
 done
 ./hlrc resume --config "$tmp/config.cfg" --math fp32 --epochs 1 --gen-len 0 >/dev/null
 ./hlrc info --weights "$tmp/weights.bin" | grep -q ' math=fp32 '
-./hlrc train "$@" --no-log --weights "$tmp/alias" >/dev/null
-./hlrc train "$@" --math fp32 --weights "$tmp/new" >/dev/null
-cmp "$tmp/new" "$tmp/alias"
 if ./hlrc train "$@" --math bad 2>/dev/null; then exit 1; fi
-if ./hlrc train "$@" --math log --no-log 2>/dev/null; then exit 1; fi

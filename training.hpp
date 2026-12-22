@@ -16,7 +16,6 @@ struct Training {
     double best = -1;
     uint64_t dataset = 0;
 
-    bool active() const { return clip || warmup || patience || best >= 0; }
     void validate() const {
         if (!std::isfinite(clip) || clip < 0 || warmup < 0 || warmed < 0 || warmed > warmup ||
             patience < 0 || stale < 0 || !std::isfinite(best) || (best < 0 && best != -1))

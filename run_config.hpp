@@ -42,9 +42,6 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
         if (line.empty() || line[0] == '#' || line[0] == ';')
             continue;
         if (line.front() == '[') {
-            if (command.empty())
-                error("specify train, resume, generate, evaluate, info, compare or quantize before "
-                      "--config");
             if (line.back() != ']')
                 error("invalid section");
             section = trim(line.substr(1, line.size() - 2));
@@ -55,7 +52,7 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
                 error("duplicate section " + section);
             continue;
         }
-        if (!command.empty() && section.empty())
+        if (section.empty())
             error("expected section before option");
         auto sep = line.find('=');
         if (sep == std::string::npos)
@@ -73,18 +70,14 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
         if (key == "corpus" || key == "weights" || key == "best-weights" || key == "output" ||
             key == "validation-file")
             value = (path.parent_path() / value).string();
-        if (!command.empty() && key == "mode")
-            error("mode is selected by the command");
         if (!sections[section].emplace(key, value).second)
             error("duplicate option " + key);
     }
     if (file.bad())
         throw std::runtime_error("cannot read config " + path.string());
-    if (command.empty())
-        return sections[""];
     if (!sections.count(command))
         throw std::invalid_argument("missing section [" + command + "]");
-    Options result{{"mode", command}};
+    Options result;
     bool experiment = command == "experiment";
     for (const auto &[key, value] : sections["common"]) {
         if (key == "weights") {
@@ -116,34 +109,24 @@ inline Options read(const std::filesystem::path &path, const std::string &comman
 
 // Convert a single run into the existing CLI so validation and training stay shared.
 inline std::vector<std::string> expand(int argc, char **argv) {
-    std::string command = argv[1];
+    const std::string mode = argv[1];
     int first = 2;
-    if (command == "--config") {
-        command.clear();
-        first = 1;
-    } else if (!commands.count(command)) {
-        throw std::invalid_argument("unknown command " + command + " (see hlrc help)");
-    }
+    if (!commands.count(mode))
+        throw std::invalid_argument("unknown command " + mode + " (see hlrc help)");
     std::filesystem::path optsPath = "config.cfg";
     if (first < argc && std::string(argv[first]) == "--config") {
         if (++first >= argc)
             throw std::invalid_argument("--config requires a path");
         optsPath = argv[first++];
     }
-    Options opts = read(optsPath, command);
-    const auto mode = opts["mode"];
-    opts.erase("mode");
+    Options opts = read(optsPath, mode);
     const bool experiment = mode == "experiment", train = mode == "train", resume = mode == "resume",
                compare = mode == "compare" || experiment;
     const bool eval = mode == "evaluate", quantize = mode == "quantize";
     const bool generate = mode == "generate", info = mode == "info";
-    if (!train && !resume && !generate && !compare && !info && !eval && !quantize)
-        throw std::invalid_argument(
-            "expected mode = train, resume, generate, evaluate, info, compare or quantize");
-
-    const Keys flags{"diagnostics", "ablate",       "half",           "no-log",    "serial",
-                     "reset",       "single-scale", "static",         "symmetric", "overlap",
-                     "learn-decay", "save-best",    "early-stopping", "no-cache",  "ngrams"};
+    const Keys flags{"diagnostics", "ablate",      "serial",         "reset",    "single-scale",
+                     "static",      "symmetric",   "overlap",        "no-cache", "ngrams",
+                     "learn-decay", "save-best",   "early-stopping"};
     Keys allowed;
     if (experiment)
         allowed.insert({"seeds", "suite", "gen-len", "diagnostics", "lr-scheduler", "lr-patience",
@@ -177,8 +160,8 @@ inline std::vector<std::string> expand(int argc, char **argv) {
     if (train || compare) {
         allowed.insert({"dim", "seq-len", "anchors", "levels", "min-iters", "max-iters", "tol", "beta",
                         "lr", "batch-size", "threads"});
-        allowed.insert({"half", "no-log", "serial", "reset", "single-scale", "static", "symmetric",
-                        "overlap", "learn-decay", "anchor-tau", "context-gain", "fast-channels"});
+        allowed.insert({"serial", "reset", "single-scale", "static", "symmetric", "overlap",
+                        "learn-decay", "anchor-tau", "context-gain", "fast-channels"});
         if (compare && !experiment) {
             allowed.erase("diagnostics");
             allowed.erase("ablate");
@@ -187,7 +170,7 @@ inline std::vector<std::string> expand(int argc, char **argv) {
             allowed.insert("model");
     }
     if (train || resume || compare)
-        allowed.insert({"clip-norm", "warmup-steps", "ngrams"});
+        allowed.insert({"clip-norm", "warmup-steps", "ngrams", "stride"});
     if (train || resume)
         allowed.insert({"save-best", "best-weights", "early-stopping", "early-stopping-patience"});
     if (train || resume || generate)
@@ -203,19 +186,11 @@ inline std::vector<std::string> expand(int argc, char **argv) {
         allowed.insert({"lr", "batch-size"});
     if (resume || generate || eval)
         allowed.insert({"threads", "serial"});
-    bool math_override = false;
     for (int i = first; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg.compare(0, 2, "--") || !allowed.count(arg.substr(2)))
             throw std::invalid_argument("invalid override for " + mode + ": " + arg);
         auto key = arg.substr(2);
-        if (key == "math" || key == "half" || key == "no-log") {
-            if (math_override)
-                throw std::invalid_argument("choose one arithmetic mode");
-            math_override = true;
-            for (auto name : {"math", "half", "no-log"})
-                opts.erase(name);
-        }
         if (std::find(modern::research::names.begin(), modern::research::names.begin() + 7, key) !=
                 modern::research::names.begin() + 7 &&
             (i + 1 == argc || std::string(argv[i + 1]).find("--") == 0)) {
