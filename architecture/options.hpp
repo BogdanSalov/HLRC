@@ -18,22 +18,34 @@ enum Feature : unsigned {
     Grid = 32,
     Hypotheses = 64,
     Adaptive = 128,
-    Anderson = 256
+    Anderson = 256,
+    Associative = 512,
+    Shift = 1024,
+    // Every feature bit. The two solver bits are selected through "solver", not as switches.
+    All = 2047
 };
-inline constexpr std::array<const char *, 9> names = {
+inline constexpr std::array<const char *, 11> names = {
     "phase-memory", "prediction-error-memory", "transition-memory", "anchor-utility",
     "second-order", "dynamic-multigrid",       "hypothesis-memory", "adaptive",
-    "anderson"};
-inline constexpr std::array<const char *, 10> settings = {
+    "anderson",     "associative-memory",      "byte-shift"};
+inline constexpr std::array<const char *, 11> settings = {
     "phase-channels", "error-decay",    "transition-slots",   "anchor-exploration", "second-order-gain",
-    "solver",         "solver-history", "boundary-threshold", "hypothesis-dim",     "error-gain"};
+    "solver",         "solver-history", "boundary-threshold", "hypothesis-dim",     "error-gain",
+    "associative-heads"};
+// Index of an on/off switch in names, or -1 for solver parts and unknown keys.
+inline int switch_index(const std::string &key) {
+    auto it = std::find(names.begin(), names.end(), key);
+    int i = it - names.begin();
+    return it == names.end() || (1u << i) == Adaptive || (1u << i) == Anderson ? -1 : i;
+}
+// Switches that add trainable tensors: a checkpoint can turn them off, never on.
+inline constexpr unsigned trainable = Associative | Shift;
 inline bool option(const std::string &key) {
-    return std::find(names.begin(), names.begin() + 7, key) != names.begin() + 7 ||
-           std::find(settings.begin(), settings.end(), key) != settings.end();
+    return switch_index(key) >= 0 || std::find(settings.begin(), settings.end(), key) != settings.end();
 }
 struct Options {
     unsigned mask = 0;
-    int channels = 0, slots = 16, exploration = 4, history = 3, width = 8;
+    int channels = 0, slots = 16, exploration = 4, history = 3, width = 8, heads = 4;
     float rho = .85f, gain = .15f, threshold = .32f, error_gain = .25f;
     bool on(Feature f) const { return mask & f; }
     int phase_dim(int d) const {
@@ -50,19 +62,18 @@ struct Options {
         return s.empty() ? "baseline" : s;
     }
     void validate(int d) const {
-        if (mask >= 512 || channels < 0 || channels % 2 || (on(Phase) && (d < 2 || channels > d)) ||
+        if (mask > All || heads < 1 || (on(Associative) && d % heads) || channels < 0 || channels % 2 || (on(Phase) && (d < 2 || channels > d)) ||
             slots < 1 || slots > 256 || exploration < 0 || exploration > 256 || history < 2 ||
             history > 3 || width < 1 || width > 64 || !(rho >= 0 && rho < 1) ||
             !(gain >= 0 && gain <= 2) || !(threshold > 0 && threshold <= 1) ||
             !(error_gain >= 0 && error_gain <= 2))
             throw std::invalid_argument("invalid architecture settings (phase-channels must be even and "
-                                        "fit dim, solver-history 2 or 3)");
+                                        "fit dim, solver-history 2 or 3, associative-heads must divide dim)");
     }
     void apply(const std::map<std::string, std::string> &opts) {
         for (auto &[key, v] : opts) {
-            auto it = std::find(names.begin(), names.begin() + 7, key);
-            if (it != names.begin() + 7) {
-                unsigned bit = 1u << (it - names.begin());
+            if (int index = switch_index(key); index >= 0) {
+                unsigned bit = 1u << index;
                 if (v == "true" || v == "1")
                     mask |= bit;
                 else if (v == "false" || v == "0")
@@ -100,6 +111,8 @@ struct Options {
                 in >> threshold;
             else if (key == "error-gain")
                 in >> error_gain;
+            else if (key == "associative-heads")
+                in >> heads;
             else
                 throw std::invalid_argument(key);
             if (!in || !in.eof())
@@ -117,6 +130,7 @@ struct Options {
         real(gain);
         real(threshold);
         real(error_gain);
+        word(heads);
     }
     template <class Integer, class Real> void read(Integer integer, Real real) {
         mask = integer();
@@ -129,6 +143,7 @@ struct Options {
         gain = real();
         threshold = real();
         error_gain = real();
+        heads = integer();
     }
 };
 struct Counters {

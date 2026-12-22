@@ -258,6 +258,8 @@ int main() {
     // A novel byte well inside a stream must be retained across block boundaries.
     Config keyCfg = cfg;
     keyCfg.anchors = 2;
+    // Keys are the raw byte vectors only without the convolution.
+    keyCfg.conv = 0;
     Model keyModel(keyCfg, rng);
     auto &emb = keyModel.p[0];
     std::fill(emb.w.begin(), emb.w.end(), 0.f);

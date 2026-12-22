@@ -14,7 +14,7 @@ for type in fp32 int16 int8 int6 int4 int3 int2; do
     size=$(wc -c <"$file")
     test "$size" -lt "$last"
     last=$size
-    ./hlrc info --weights "$file" | grep -q "version=8 .*weight_type=$type compact=1"
+    ./hlrc info --weights "$file" | grep -q "version=9 .*weight_type=$type compact=1"
     ./hlrc generate "$@" --weights "$file" --seed 73 --gen-len 100 | tail -c 101 >"$tmp/text"
     ./hlrc generate "$@" --weight-type "$type" --seed 73 --gen-len 100 | tail -c 101 | cmp - "$tmp/text"
     ./hlrc evaluate "$@" --weights "$file" | grep '^val_loss=' >"$tmp/score"

@@ -40,13 +40,13 @@ struct Plan {
         if (suite != "single" && suite != "combined" && suite != "leave-one-out" && suite != "all")
             throw std::invalid_argument("suite expects single, combined, leave-one-out or all");
         if (suite == "single" || suite == "all")
-            for (unsigned bit = 1; bit <= Anderson; bit *= 2)
+            for (unsigned bit = 1; bit <= All; bit *= 2)
                 if (selected & bit)
                     add(bit);
         if (suite != "single")
             add(selected);
         if (suite == "leave-one-out" || suite == "all")
-            for (unsigned bit = 1; bit <= Anderson; bit *= 2)
+            for (unsigned bit = 1; bit <= All; bit *= 2)
                 if (selected & bit)
                     add(selected ^ bit);
         return masks;
@@ -140,7 +140,7 @@ inline int experiment(const Plan &plan, Config config, const hlrc::TrainCliConfi
                       std::string_view valid, bool diagnostics) {
     if (cli.epochs < 1 || valid.size() < 2 || cli.load_weights || config.kind != "hlrc")
         throw std::invalid_argument("experiment requires HLRC, validation and at least one fresh epoch");
-    unsigned selected = config.arch.mask ? config.arch.mask : 511u;
+    unsigned selected = config.arch.mask ? config.arch.mask : unsigned(All);
     config.arch.mask = selected;
     config.arch.validate(config.d);
     if (!config.anchors && config.arch.on(Utility))
